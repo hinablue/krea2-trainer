@@ -199,6 +199,13 @@ def run_fixture(mode, directory, encoding="varlen"):
         return events
 
     ema_events = instrument_ema(trainer, 0)
+    preview_steps = []
+    preview_args = []
+    if mode == "tqd":
+        # The last step is also the end of the epoch. A Turbo preview must
+        # not swap the full checkpoint twice for the same set of weights.
+        preview_args = ["--sample_every_n_steps", "2", "--sample_every_n_epochs", "1"]
+        trainer.sample_images = lambda accelerator, args, epoch, steps, *rest: preview_steps.append(steps)
 
     # Fixture replaces only model loading; real dataset/trainer/DiT forward,
     # gradient checkpointing, AdamW, Accelerator and checkpoint saving all run.
@@ -208,9 +215,11 @@ def run_fixture(mode, directory, encoding="varlen"):
     with (
         patch.object(krea2_utils, "load_krea2_dit", side_effect=load_tiny),
         patch(trainer_patch, return_value=trainer),
-        patch.object(sys, "argv", ["krea2-train-lora", *cli_args]),
+        patch.object(sys, "argv", ["krea2-train-lora", *cli_args, *preview_args]),
     ):
         training_main()
+    if mode == "tqd" and preview_steps != [2]:
+        raise AssertionError(f"Expected a single end-of-epoch preview, got steps {preview_steps}")
     profile = json.loads((output / "training-profile.json").read_text())
     if not profile["complete"] or profile["collected_microsteps"] != 1:
         raise AssertionError("Bounded profiling failed in the real training loop")

@@ -1,5 +1,7 @@
 # 全新 LoRA／TQD 訓練：throughput 模式與 RAW 模型實測
 
+> 本頁保留最初 BF16 與 `torch.compile` 對照。新版另有[原生 FP8 與 checkpoint 間隔實測](gb10-native-fp8.md)，預設仍關閉 FP8。兩輪 TQD 權重及核心程式有差異，請在同一輪內比較數字。
+
 ## 範圍與結論
 
 本輪只處理**從 RAW 底模建立新 LoRA 的一般／TQD 訓練**，不再優化 RFT、FlowDPO、FlowCPO。本輪開始時已保存 `src/` 基準，既有 Python trainer/model source 與後訓練檔案保持不變。
@@ -36,7 +38,7 @@ COMPILE_MODE=max-autotune-no-cudagraphs ./run_training_tqd.sh
 
 這是正常訓練入口，不是自動停止的 benchmark。請沿用正確的資料與模型設定，並使用新的 output 名稱／目錄，避免覆蓋既有 LoRA。
 
-本機目前找到的模型位於 `workspace/models/` 子目錄，不是兩個 local wrapper 的歷史平面預設路徑。沒有既有 `ENV_FILE` 時，需另外明確傳入：
+`run_training_tqd.sh` 會優先使用 `MODEL_DIR` 下的 `diffusion_models/`、`vae/`、`text_encoders/` 子目錄，並保留舊版平面目錄的相容性。若模型放在其他位置，或使用 `run_training.sh`，可個別覆寫路徑。
 
 ```bash
 RAW_DIT="$PWD/workspace/models/diffusion_models/krea2_raw_bf16.safetensors"
@@ -44,7 +46,7 @@ VAE="$PWD/workspace/models/vae/qwen_image_vae.safetensors"
 TEXT_ENCODER="$PWD/workspace/models/text_encoders/Huihui-Qwen3-VL-4B-Instruct-abliterated.safetensors"
 ```
 
-上述路徑需以環境變數傳給 launcher（例如 `export` 或同一行命令前綴）；本輪沒有擅自改你的模型、資料、輸出路徑。
+上述路徑需以環境變數傳給 launcher，可用 `export` 或同一行命令前綴。
 
 ### Profile 契約
 

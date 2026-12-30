@@ -157,7 +157,8 @@ def optimize_state_dict_with_fp8(
             quantized_weight = quantized_weight.to(original_device)
 
         # keep scale shape: [1] or [out,1] or [out, num_blocks, 1]. We can determine the quantization mode from the shape of scale_weight in the patched model.
-        scale_tensor = scale_tensor.to(dtype=original_dtype, device=quantized_weight.device)
+        scale_dtype = torch.float32 if quantization_mode == "tensor" else original_dtype
+        scale_tensor = scale_tensor.to(dtype=scale_dtype, device=quantized_weight.device)
 
         state_dict[fp8_key] = quantized_weight
         state_dict[scale_key] = scale_tensor
@@ -215,7 +216,7 @@ def quantize_weight(
 
     else:
         # per-tensor
-        tensor_max = torch.max(torch.abs(tensor).view(-1))
+        tensor_max = tensor.abs().amax().float()
         scale = tensor_max / max_value
 
     # print(f"Optimizing {key} with scale: {scale}")
@@ -347,7 +348,8 @@ def load_safetensors_with_fp8_optimization(
                     quantized_weight = quantized_weight.to(original_device)
 
                 # keep scale shape: [1] or [out,1] or [out, num_blocks, 1]. We can determine the quantization mode from the shape of scale_weight in the patched model.
-                scale_tensor = scale_tensor.to(dtype=original_dtype, device=quantized_weight.device)
+                scale_dtype = torch.float32 if quantization_mode == "tensor" else original_dtype
+                scale_tensor = scale_tensor.to(dtype=scale_dtype, device=quantized_weight.device)
 
                 state_dict[fp8_key] = quantized_weight
                 state_dict[scale_key] = scale_tensor
@@ -362,77 +364,24 @@ def load_safetensors_with_fp8_optimization(
     return state_dict
 
 
-def fp8_linear_forward_patch(self: nn.Linear, x, use_scaled_mm=False, max_value=None):
-    """
-    Patched forward method for Linear layers with FP8 weights.
-
-    Args:
-        self: Linear layer instance
-        x (torch.Tensor): Input tensor
-        use_scaled_mm (bool): Use scaled_mm for FP8 Linear layers, requires SM 8.9+ (RTX 40 series)
-        max_value (float): Maximum value for FP8 quantization. If None, no quantization is applied for input tensor.
-
-    Returns:
-        torch.Tensor: Result of linear transformation
-    """
+def fp8_linear_forward_patch(self: nn.Linear, x, use_scaled_mm=False):
     if use_scaled_mm:
-        # **not tested**
-        # _scaled_mm only works for per-tensor scale for now (per-channel scale does not work in certain cases)
-        if self.scale_weight.ndim != 1:
-            raise ValueError("scaled_mm only supports per-tensor scale_weight for now.")
+        from krea2_trainer.modules.fp8_scaled_mm import frozen_fp8_linear
 
-        input_dtype = x.dtype
-        original_weight_dtype = self.scale_weight.dtype
-        target_dtype = self.weight.dtype
-        # assert x.ndim == 3, "Input tensor must be 3D (batch_size, seq_len, hidden_dim)"
+        return frozen_fp8_linear(self, x)
 
-        if max_value is None:
-            # no input quantization
-            scale_x = torch.tensor(1.0, dtype=torch.float32, device=x.device)
-        else:
-            # calculate scale factor for input tensor
-            scale_x = (torch.max(torch.abs(x.flatten())) / max_value).to(torch.float32)
-
-            # quantize input tensor to FP8: this seems to consume a lot of memory
-            fp8_max_value = torch.finfo(target_dtype).max
-            fp8_min_value = torch.finfo(target_dtype).min
-            x = quantize_fp8(x, scale_x, target_dtype, fp8_max_value, fp8_min_value)
-
-        original_shape = x.shape
-        x = x.reshape(-1, x.shape[-1]).to(target_dtype)
-
-        weight = self.weight.t()
-        scale_weight = self.scale_weight.to(torch.float32)
-
-        if self.bias is not None:
-            # float32 is not supported with bias in scaled_mm
-            o = torch._scaled_mm(x, weight, out_dtype=original_weight_dtype, bias=self.bias, scale_a=scale_x, scale_b=scale_weight)
-        else:
-            o = torch._scaled_mm(x, weight, out_dtype=input_dtype, scale_a=scale_x, scale_b=scale_weight)
-
-        o = o.reshape(original_shape[0], original_shape[1], -1) if len(original_shape) == 3 else o.reshape(original_shape[0], -1)
-        return o.to(input_dtype)
-
-    else:
-        # Dequantize the weight
-        original_dtype = self.scale_weight.dtype
-        if self.scale_weight.ndim < 3:
-            # per-tensor or per-channel quantization, we can broadcast
-            dequantized_weight = self.weight.to(original_dtype) * self.scale_weight
-        else:
-            # block-wise quantization, need to reshape weight to match scale shape for broadcasting
-            out_features, num_blocks, _ = self.scale_weight.shape
-            dequantized_weight = self.weight.to(original_dtype).contiguous().view(out_features, num_blocks, -1)
-            dequantized_weight = dequantized_weight * self.scale_weight
-            dequantized_weight = dequantized_weight.view(self.weight.shape)
-
-        # Perform linear transformation
-        if self.bias is not None:
-            output = F.linear(x, dequantized_weight, self.bias)
-        else:
-            output = F.linear(x, dequantized_weight)
-
-        return output
+    # Storage-only path: restore the checkpoint dtype before applying F.linear.
+    weight = self.weight.to(self.scale_weight.dtype)
+    if self.scale_weight.ndim == 3:
+        out_features, num_blocks, _ = self.scale_weight.shape
+        weight = weight.contiguous().view(out_features, num_blocks, -1)
+    weight = (weight * self.scale_weight).view(self.weight.shape)
+    bias = self.bias
+    if not torch.is_autocast_enabled(x.device.type):
+        weight = weight.to(x.dtype)
+        if bias is not None:
+            bias = bias.to(x.dtype)
+    return F.linear(x, weight, bias)
 
 
 def apply_fp8_monkey_patch(model, optimized_state_dict, use_scaled_mm=False):
@@ -442,15 +391,11 @@ def apply_fp8_monkey_patch(model, optimized_state_dict, use_scaled_mm=False):
     Args:
         model (nn.Module): Model instance to patch
         optimized_state_dict (dict): FP8 optimized state dict
-        use_scaled_mm (bool): Use scaled_mm for FP8 Linear layers, requires SM 8.9+ (RTX 40 series)
+        use_scaled_mm (bool): Use native FP8 forward and input-gradient GEMMs on a probed CUDA device.
 
     Returns:
         nn.Module: The patched model (same instance, modified in-place)
     """
-    # # Calculate FP8 float8_e5m2 max value
-    # max_value = calculate_fp8_maxval(5, 2)
-    max_value = None  # do not quantize input tensor
-
     # Find all scale keys to identify FP8-optimized layers
     scale_keys = [k for k in optimized_state_dict.keys() if k.endswith(".scale_weight")]
 
@@ -474,14 +419,20 @@ def apply_fp8_monkey_patch(model, optimized_state_dict, use_scaled_mm=False):
 
         # Apply patch if it's a Linear layer with FP8 scale
         if isinstance(module, nn.Linear) and has_scale:
-            # register the scale_weight as a buffer to load the state_dict
-            # module.register_buffer("scale_weight", torch.tensor(1.0, dtype=module.weight.dtype))
             scale_shape = scale_shape_info[name]
-            module.register_buffer("scale_weight", torch.ones(scale_shape, dtype=module.weight.dtype))
+            if use_scaled_mm:
+                scale = optimized_state_dict[name + ".scale_weight"]
+                if scale.numel() != 1 or scale.dtype != torch.float32:
+                    raise ValueError(f"{name}: --fp8_scaled_mm requires a tensorwise FP32 scale")
+                if module.in_features % 16 or module.out_features % 16:
+                    raise ValueError(f"{name}: --fp8_scaled_mm requires feature dimensions divisible by 16")
+            module.register_buffer(
+                "scale_weight", torch.ones(scale_shape, dtype=torch.float32 if use_scaled_mm else module.weight.dtype)
+            )
 
             # Create a new forward method with the patched version.
             def new_forward(self, x):
-                return fp8_linear_forward_patch(self, x, use_scaled_mm, max_value)
+                return fp8_linear_forward_patch(self, x, use_scaled_mm)
 
             # Bind method to module
             module.forward = new_forward.__get__(module, type(module))

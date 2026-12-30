@@ -211,7 +211,10 @@ class Qwen3VLConditioner(torch.nn.Module):
             ).to(self.qwen.device, non_blocking=True)
             input_ids = torch.cat([inputs["input_ids"], suffix_ids], dim=1)
             mask = torch.cat([inputs["attention_mask"].bool(), suffix_mask], dim=1)
-            states = self.qwen(input_ids=input_ids, attention_mask=mask, output_hidden_states=True)
+            # The suffix follows right padding. Keep its RoPE positions adjacent
+            # to the prompt even when transformers defaults to sequence offsets.
+            position_ids = (mask.long().cumsum(-1) - 1).clamp_min(0)
+            states = self.qwen(input_ids=input_ids, attention_mask=mask, position_ids=position_ids, output_hidden_states=True)
 
             hiddens = torch.stack([states.hidden_states[i] for i in self.select_layers], dim=2)
             hiddens = hiddens[:, prefix_idx:]

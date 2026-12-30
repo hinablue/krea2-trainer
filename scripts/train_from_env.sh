@@ -46,6 +46,12 @@ case "${TRAIN_PERFORMANCE}" in
 esac
 ENABLE_COMPILE="${ENABLE_COMPILE:-${compile_default}}"
 ENABLE_FP8="${ENABLE_FP8:-0}"
+ENABLE_FP8_SCALED_MM="${ENABLE_FP8_SCALED_MM:-0}"
+case "${ENABLE_FP8_SCALED_MM}" in
+  0) ;;
+  1) ENABLE_FP8=1 ;;
+  *) echo "[ERROR] ENABLE_FP8_SCALED_MM must be 0 or 1" >&2; exit 2 ;;
+esac
 COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
 COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-auto}"
 COMPILE_CACHE_SIZE_LIMIT="${COMPILE_CACHE_SIZE_LIMIT:-32}"
@@ -198,6 +204,10 @@ fi
 
 if [[ "${ENABLE_FP8}" == 1 ]]; then
   TRAIN_ARGS+=(--fp8_base --fp8_scaled)
+  if [[ "${ENABLE_FP8_SCALED_MM}" == 1 ]]; then
+    TRAIN_ARGS+=(--fp8_scaled_mm)
+    echo "[INFO] Native FP8 GEMM requested for frozen Krea2 block projections and input gradients."
+  fi
 fi
 
 if [[ "${REFRESH_TEXT_CACHE_EVERY_EPOCH:-0}" == "1" ]]; then

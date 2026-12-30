@@ -252,6 +252,12 @@ class TQDBatchPropagationTests(unittest.TestCase):
             pairs = merged.get_tqd_score_pairs()
             self.assertEqual(len(pairs), 6)
 
+            # Standard training accepts subdatasets with and without scores.
+            subs.append(_MiniSubDataset([self.make_item(directory, "plain", None, None)], batch_size=4))
+            mixed = DatasetGroup(subs, merge_buckets=True, seed=42, shared_epoch=epoch)
+            self.assertIsNone(mixed.get_tqd_score_pairs())
+            self.assertEqual(sorted(mixed[i]["latents"].shape[0] for i in range(len(mixed))), [1, 2, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

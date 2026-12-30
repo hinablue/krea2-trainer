@@ -41,6 +41,42 @@ class TrainingLauncherTests(unittest.TestCase):
         )
         return env, log
 
+    def test_local_tqd_wrapper_resolves_nested_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self.base_env(Path(tmp))
+            for key in ("RAW_DIT", "TEXT_ENCODER", "VAE", "TRAIN_MODE"):
+                env.pop(key, None)
+            paths = (
+                "diffusion_models/krea2_raw_bf16.safetensors",
+                "vae/qwen_image_vae.safetensors",
+                "text_encoders/Huihui-Qwen3-VL-4B-Instruct-abliterated.safetensors",
+            )
+            for relative in paths:
+                model = Path(env["MODEL_DIR"]) / relative
+                model.parent.mkdir(parents=True)
+                model.touch()
+            env["CACHE_MODE"] = "all"
+            result = subprocess.run(["bash", str(ROOT / "run_training_tqd.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            commands = log.read_text()
+            for relative in paths:
+                self.assertIn(relative, commands)
+            self.assertIn("--timestep_sampling tqd_krea2_shift", commands)
+
+    def test_local_tqd_wrapper_preserves_flat_layout_and_explicit_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = self.base_env(Path(tmp))
+            env.pop("RAW_DIT")
+            env["CACHE_MODE"] = "all"
+            raw = Path(env["MODEL_DIR"]) / "krea2_raw_bf16.safetensors"
+            raw.parent.mkdir()
+            raw.touch()
+            result = subprocess.run(["bash", str(ROOT / "run_training_tqd.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            commands = log.read_text()
+            for path in (str(raw), env["TEXT_ENCODER"], env["VAE"]):
+                self.assertIn(path, commands)
+
     def test_step_caps_reach_real_trainer_resolution_without_epoch_override(self):
         import shlex
         from types import SimpleNamespace

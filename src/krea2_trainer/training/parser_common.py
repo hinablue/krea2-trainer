@@ -210,7 +210,7 @@ def _add_training_args(parser: argparse.ArgumentParser) -> None:
         type=_positive_int_arg,
         default=1,
         help="Checkpoint every Nth DiT block when --gradient_checkpointing is active (default: 1 = all blocks; "
-        "2 = half of blocks for faster backward with moderate extra VRAM).",
+        "2 = every other block, trading memory for less recomputation). H2D-only streamed blocks always checkpoint.",
     )
     parser.add_argument(
         "--gradient_checkpointing_cpu_offload",
@@ -535,7 +535,7 @@ def _add_timestep_args(parser: argparse.ArgumentParser) -> None:
         "--tqd_quality_norm",
         choices=["auto", "global", "batch"],
         default="auto",
-        help="Normalize TQD weights by dataset-wide analytical expectation ('global', active even at batch_size=1) or per-microbatch mean ('batch'). 'auto' uses global when dataset scores exist.",
+        help="Normalize TQD weights by dataset-wide expectation ('global', active even at batch_size=1) or per-microbatch mean ('batch'). 'auto' uses global when dataset scores exist.",
     )
     parser.add_argument(
         "--tqd_quality_power",

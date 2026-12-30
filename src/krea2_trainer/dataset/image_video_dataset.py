@@ -1016,7 +1016,11 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
             merged_buckets: dict[Any, list[ItemInfo]] = {}
             for dataset in self.datasets:
                 for reso, items in dataset.batch_manager.buckets.items():
-                    merged_buckets.setdefault(reso, []).extend(items)
+                    # Scores are optional for ordinary LoRA, but a batch must
+                    # have a consistent set of fields for every image.
+                    for item in items:
+                        scored = item.tqd_structure_score is not None
+                        merged_buckets.setdefault((reso, scored), []).append(item)
             self._merged_batch_manager = BucketBatchManager(
                 merged_buckets,
                 self.datasets[0].batch_size,
@@ -1030,23 +1034,24 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
             )
             self._merged_batch_manager.show_bucket_info()
 
-    def get_tqd_score_pairs(self) -> Optional[list[tuple[float, float]]]:
-        """Return repeat-weighted (structure, detail) score pairs if every item in the group is TQD-scored."""
-        pairs: list[tuple[float, float]] = []
-        saw_unscored = False
+    def get_tqd_score_buckets(self) -> Optional[dict[tuple[int, int], list[tuple[float, float]]]]:
+        """Group repeat-weighted scores by resolution for truncated Krea2 sampling."""
+        groups = {}
         for dataset in self.datasets:
             manager = getattr(dataset, "batch_manager", None)
             if manager is None:
                 return None
-            for items in manager.buckets.values():
+            for resolution, items in manager.buckets.items():
+                pairs = groups.setdefault(resolution[:2], [])
                 for item in items:
                     if item.tqd_structure_score is None or item.tqd_detail_score is None:
-                        saw_unscored = True
-                    else:
-                        pairs.append((float(item.tqd_structure_score), float(item.tqd_detail_score)))
-        if not pairs or saw_unscored:
-            return None
-        return pairs
+                        return None
+                    pairs.append((float(item.tqd_structure_score), float(item.tqd_detail_score)))
+        return groups or None
+
+    def get_tqd_score_pairs(self) -> Optional[list[tuple[float, float]]]:
+        groups = self.get_tqd_score_buckets()
+        return [pair for pairs in groups.values() for pair in pairs] if groups else None
 
     def __len__(self):
         if self._merged_batch_manager is not None:

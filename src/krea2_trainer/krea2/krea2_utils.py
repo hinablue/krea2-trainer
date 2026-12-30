@@ -57,13 +57,15 @@ def load_krea2_dit(
     split_attn: bool = False,
     lora_weights: Optional[list] = None,
     lora_multipliers: Optional[list] = None,
+    fp8_scaled_mm: bool = False,
 ) -> SingleStreamDiT:
     """Build the K2 single-stream MMDiT on meta and load weights (assign=True).
 
     When ``fp8_scaled`` is True, the per-block Linear weights are dynamically quantized to
     scaled fp8 at load time and the matching Linear forwards are monkey-patched to
-    dequantize on the fly (cf. Z-Image / qwen_image). ``dtype`` is then ignored — non-target
-    weights (norms, modulation, embedders, heads) keep their checkpoint dtype.
+    dequantize on the fly. ``fp8_scaled_mm`` opts into tensorwise E4M3 forward and
+    input-gradient matmuls instead. Non-target tensors follow the BF16 baseline
+    in that mode, and keep the checkpoint dtype for the storage-only path.
 
     ``lora_weights`` (a list of loaded LoRA state dicts, with optional ``lora_multipliers``)
     are merged into the base weights at load time. This is the only correct route under fp8
@@ -77,6 +79,11 @@ def load_krea2_dit(
     """
     device = torch.device(device)
     loading_device = device if loading_device is None else torch.device(loading_device)
+    if fp8_scaled_mm:
+        from krea2_trainer.modules.fp8_scaled_mm import check_scaled_mm
+
+        check_scaled_mm(device)
+        fp8_scaled = True
     has_lora = lora_weights is not None and len(lora_weights) > 0
 
     logger.info(
@@ -96,6 +103,7 @@ def load_krea2_dit(
             lora_weights_list=lora_weights,
             lora_multipliers=lora_multipliers,
             fp8_optimization=fp8_scaled,
+            quantization_mode="tensor" if fp8_scaled_mm else "block",
             calc_device=device,
             move_to_device=(loading_device == device),
             dit_weight_dtype=None if fp8_scaled else dtype,
@@ -103,7 +111,9 @@ def load_krea2_dit(
             exclude_keys=KREA2_FP8_OPTIMIZATION_EXCLUDE_KEYS if fp8_scaled else None,
         )
         if fp8_scaled:
-            apply_fp8_monkey_patch(dit, sd, use_scaled_mm=False)
+            if fp8_scaled_mm:
+                _match_native_compute_dtype(sd)
+            apply_fp8_monkey_patch(dit, sd, use_scaled_mm=fp8_scaled_mm)
         if loading_device.type != "cpu":
             for key in sd.keys():
                 sd[key] = sd[key].to(loading_device)
@@ -115,7 +125,17 @@ def load_krea2_dit(
         sd = load_safetensors(dit_path, device=loading_device, disable_mmap=True, dtype=dtype)
         dit.load_state_dict(sd, strict=True, assign=True)
 
+    if fp8_scaled_mm:
+        dit.requires_grad_(False)
     return dit
+
+
+def _match_native_compute_dtype(sd):
+    # Match the standard Krea2 BF16 load for modulation and other non-target
+    # tensors. FP32 modulation would upcast the residual stream in every block.
+    for name, weight in sd.items():
+        if not name.endswith(".scale_weight") and weight.dtype in (torch.float16, torch.float32):
+            sd[name] = weight.bfloat16()
 
 
 def load_krea2_dit_state_dict(
@@ -124,12 +144,13 @@ def load_krea2_dit_state_dict(
     calc_device: Union[str, torch.device] = "cpu",
     result_device: Union[str, torch.device] = "cpu",
     config: SingleMMDiTConfig = single_mmdit_large_wide,
+    fp8_scaled_mm: bool = False,
 ) -> dict:
     """Produce a Krea 2 DiT state dict matching a model loaded via ``load_krea2_dit``.
 
     Unlike ``load_krea2_dit`` this builds no ``nn.Module`` — it returns only the weights,
     for swapping the base weights of an already-built model in place (e.g. RAW-train /
-    Turbo-sample). When ``fp8_scaled`` is True the per-block Linears are dynamically
+    Turbo-sample). When ``fp8_scaled`` or ``fp8_scaled_mm`` is True the per-block Linears are dynamically
     quantized exactly as in ``load_krea2_dit`` (quantization runs on ``calc_device``), so
     the returned keys include the matching ``.scale_weight`` entries and line up 1:1 with
     the live model's ``named_parameters()`` + ``named_buffers()``. The result is moved to
@@ -146,18 +167,21 @@ def load_krea2_dit_state_dict(
     # dict never round-trips through a full CPU copy (the M2 GPU-direct swap path).
     move_to_device = calc_dev == rd
 
-    if fp8_scaled:
+    if fp8_scaled or fp8_scaled_mm:
         sd = load_safetensors_with_lora_and_fp8(
             model_files=dit_path,
             lora_weights_list=None,
             lora_multipliers=None,
             fp8_optimization=True,
+            quantization_mode="tensor" if fp8_scaled_mm else "block",
             calc_device=calc_dev,
             move_to_device=move_to_device,
             dit_weight_dtype=None,
             target_keys=KREA2_FP8_OPTIMIZATION_TARGET_KEYS,
             exclude_keys=KREA2_FP8_OPTIMIZATION_EXCLUDE_KEYS,
         )
+        if fp8_scaled_mm:
+            _match_native_compute_dtype(sd)
     else:
         # Load without mmap (disable_mmap=True) to avoid the official load_file's transient ~2x
         # RAM, file locking, and lazy disk reads. Load directly to result_device in bf16.

@@ -249,7 +249,7 @@ def validate_post_training_args(args):
     if getattr(args, "base_weights", None):
         if getattr(args, "reference_lora", None):
             raise ValueError("--reference_lora cannot be combined with --base_weights")
-        if getattr(args, "fp8_base", False) or getattr(args, "fp8_scaled", False):
+        if any(getattr(args, key, False) for key in ("fp8_base", "fp8_scaled", "fp8_scaled_mm")):
             raise ValueError("--base_weights merging is unsafe with FP8 post-training; use --reference_lora instead")
     if getattr(args, "base_weights_multiplier", None):
         if not getattr(args, "base_weights", None):
@@ -451,6 +451,8 @@ def build_reference_contract(args):
         },
     }
 
+    if getattr(args, "fp8_scaled_mm", False):
+        contract["settings"]["fp8_scaled_mm"] = True
     if args.post_training == "flow_cpo":
         # Do not change even the key set of the existing RFT/DPO version-1 contract.
         contract.pop("flow_dpo_beta")

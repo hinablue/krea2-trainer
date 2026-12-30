@@ -5,7 +5,7 @@ build/load the single-stream MMDiT, reuse the Qwen-Image VAE, and run flow-match
 in K2's token space (replicating sampling.prepare batched, with varlen text padding).
 
 Wired: bf16 + gradient checkpointing, sample generation during training (text-to-image,
-optional CFG), dynamic scaled fp8 for the DiT (--fp8_base --fp8_scaled), block swap
+optional CFG), dynamic scaled FP8 storage and native GEMMs (--fp8_scaled_mm), block swap
 (--blocks_to_swap, CPU offloading of the main blocks), and torch.compile of the main
 blocks (--compile).
 """
@@ -73,6 +73,10 @@ class Krea2NetworkTrainer(NetworkTrainer):
         # K2 fp8 supports only the scaled (dynamic) path. Treat --fp8_base as the user-facing
         # request and automatically enable --fp8_scaled, so migrated sd-scripts style configs do
         # not silently run bf16 or fail just because they lack the K2-specific companion flag.
+        if getattr(args, "fp8_scaled_mm", False):
+            if args.base_weights:
+                raise ValueError("--fp8_scaled_mm cannot merge --base_weights into an already quantized model")
+            args.fp8_base = args.fp8_scaled = True
         if args.fp8_base and not args.fp8_scaled:
             logger.info("Krea 2 fp8 requested via --fp8_base; enabling --fp8_scaled for dynamic scaled fp8 DiT loading.")
             args.fp8_scaled = True
@@ -451,7 +455,11 @@ class Krea2NetworkTrainer(NetworkTrainer):
                 # _overwrite_weights). The snapshot must be taken before the first overwrite.
                 if self._turbo_stash is None:
                     self._turbo_stash = krea2_utils.load_krea2_dit_state_dict(
-                        args.turbo_dit, fp8_scaled=args.fp8_scaled, calc_device=accelerator.device, result_device="cpu"
+                        args.turbo_dit,
+                        fp8_scaled=args.fp8_scaled,
+                        calc_device=accelerator.device,
+                        result_device="cpu",
+                        fp8_scaled_mm=getattr(args, "fp8_scaled_mm", False),
                     )
                 if self._raw_stash is None:
                     self._raw_stash = self._snapshot_weights(model)
@@ -467,7 +475,11 @@ class Krea2NetworkTrainer(NetworkTrainer):
                 self._free_base_weights(model)
                 clean_memory_on_device(accelerator.device)
                 turbo_sd = krea2_utils.load_krea2_dit_state_dict(
-                    args.turbo_dit, fp8_scaled=args.fp8_scaled, calc_device=accelerator.device, result_device=accelerator.device
+                    args.turbo_dit,
+                    fp8_scaled=args.fp8_scaled,
+                    calc_device=accelerator.device,
+                    result_device=accelerator.device,
+                    fp8_scaled_mm=getattr(args, "fp8_scaled_mm", False),
                 )
                 self._assign_weights(model, turbo_sd)
                 del turbo_sd
@@ -496,7 +508,11 @@ class Krea2NetworkTrainer(NetworkTrainer):
                 self._free_base_weights(model)
                 clean_memory_on_device(accelerator.device)
                 raw_sd = krea2_utils.load_krea2_dit_state_dict(
-                    args.dit, fp8_scaled=args.fp8_scaled, calc_device=accelerator.device, result_device=accelerator.device
+                    args.dit,
+                    fp8_scaled=args.fp8_scaled,
+                    calc_device=accelerator.device,
+                    result_device=accelerator.device,
+                    fp8_scaled_mm=getattr(args, "fp8_scaled_mm", False),
                 )
                 self._assign_weights(model, raw_sd)
                 del raw_sd
@@ -524,14 +540,16 @@ class Krea2NetworkTrainer(NetworkTrainer):
         loading_device: str,
         dit_weight_dtype: Optional[torch.dtype],
     ):
-        # For fp8_scaled, dit_weight_dtype is None (the base trainer skips the post-load cast);
-        # the fp8 path ignores dtype and keeps non-target weights in their checkpoint dtype.
+        # The base trainer skips its post-load cast for scaled FP8. The loader
+        # preserves other checkpoint dtypes for storage only, or uses BF16 for native GEMMs.
         dtype = dit_weight_dtype if dit_weight_dtype is not None else torch.bfloat16
+        native_fp8 = getattr(args, "fp8_scaled_mm", False)
         model = krea2_utils.load_krea2_dit(
             dit_path,
-            device=loading_device,
+            device=accelerator.device if native_fp8 else loading_device,
             dtype=dtype,
             fp8_scaled=args.fp8_scaled,
+            fp8_scaled_mm=native_fp8,
             loading_device=loading_device,
             attn_mode=attn_mode,
             split_attn=split_attn,
@@ -540,6 +558,13 @@ class Krea2NetworkTrainer(NetworkTrainer):
             fp8_params = sum(1 for p in model.parameters() if p.dtype in (torch.float8_e4m3fn, torch.float8_e5m2))
             fp8_buffers = sum(1 for b in model.buffers() if b.dtype in (torch.float8_e4m3fn, torch.float8_e5m2))
             scale_buffers = sum(1 for name, _ in model.named_buffers() if name.endswith(".scale_weight"))
+            if native_fp8:
+                expected = 8 * len(model.blocks)
+                if fp8_params != expected or scale_buffers != expected:
+                    raise RuntimeError(f"Expected {expected} native FP8 weights and scales, got {fp8_params} and {scale_buffers}")
+                logger.info(
+                    "Native torch._scaled_mm enabled for %d frozen projections (E4M3 forward and input gradient)", fp8_params
+                )
             logger.info(
                 "Krea 2 DiT fp8_scaled active for %s: %s fp8 parameter tensors, %s fp8 buffers, %s scale_weight buffers.",
                 dit_path,
@@ -669,6 +694,11 @@ def krea2_setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         "--fp8_scaled",
         action="store_true",
         help="use dynamic scaled fp8 for the DiT (requires --fp8_base). Quantizes per-block Linears at load time.",
+    )
+    parser.add_argument(
+        "--fp8_scaled_mm",
+        action="store_true",
+        help="Use native CUDA E4M3 GEMMs for frozen block linears and input gradients (implies --fp8_base --fp8_scaled).",
     )
     parser.add_argument(
         "--text_encoder",

@@ -9,6 +9,7 @@ prefix per sample — this lets the shared varlen / cu_seqlens machinery handle 
 
 import math
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -363,8 +364,10 @@ class SingleStreamDiT(nn.Module):
         # musubi training hooks
         self.gradient_checkpointing = False
         self.gradient_checkpointing_interval = 1
+        self.activation_cpu_offloading = False
         self.blocks_to_swap = 0
         self.offloader = None
+        self._streamed_blocks = frozenset()
         # Geometry only: never cache activations affected by model/LoRA weights.
         # Not buffers, so native checkpoints retain exactly the same keys.
         self._training_metadata_cache = OrderedDict()
@@ -462,15 +465,16 @@ class SingleStreamDiT(nn.Module):
         return metadata
 
     def enable_gradient_checkpointing(self, cpu_offload: bool = False, interval: int = 1):
-        # cpu_offload is accepted for interface parity; not implemented for K2 yet.
         if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
             raise ValueError("gradient_checkpointing_interval must be a positive integer")
         self.gradient_checkpointing = True
         self.gradient_checkpointing_interval = interval
+        self.activation_cpu_offloading = cpu_offload
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
         self.gradient_checkpointing_interval = 1
+        self.activation_cpu_offloading = False
 
     # Block swap (CPU offloading of the main SingleStreamBlocks). Mirrors the other
     # musubi architectures: the trainer calls enable_block_swap + move_to_device_except_swap_blocks
@@ -480,6 +484,9 @@ class SingleStreamDiT(nn.Module):
         num_main_blocks = len(self.blocks)
         assert num_blocks <= num_main_blocks - 2, f"Cannot swap more than {num_main_blocks - 2} blocks. Requested {num_blocks}."
         self.offloader = create_offloader("single", self.blocks, num_main_blocks, num_blocks, config)
+        # A reused H2D ring slot cannot be saved for backward. Always recompute
+        # streamed blocks after the offloader has reloaded their frozen weights.
+        self._streamed_blocks = frozenset(self.offloader.stream_idx) if config.h2d_only else frozenset()
         print(
             f"Krea 2: Block swap enabled. Swapping {num_blocks} of {num_main_blocks} blocks "
             f"to device {config.device}. Supports backward: {config.supports_backward}"
@@ -576,9 +583,13 @@ class SingleStreamDiT(nn.Module):
             if (
                 self.gradient_checkpointing
                 and self.training
-                and (index % self.gradient_checkpointing_interval == 0)
+                and (index % self.gradient_checkpointing_interval == 0 or index in self._streamed_blocks)
             ):
-                combined = torch.utils.checkpoint.checkpoint(block, combined, tvec, freqs, attn_params, use_reentrant=False)
+                # Offload the checkpoint's saved inputs, keeping the live output
+                # on device for any following non-checkpointed blocks.
+                offload = self.activation_cpu_offloading and combined.is_cuda and torch.is_grad_enabled()
+                with torch.autograd.graph.save_on_cpu(pin_memory=True) if offload else nullcontext():
+                    combined = torch.utils.checkpoint.checkpoint(block, combined, tvec, freqs, attn_params, use_reentrant=False)
             else:
                 combined = block(combined, tvec, freqs, attn_params)
 

@@ -61,6 +61,16 @@ def get_sanitized_config_or_none(args: argparse.Namespace):
     return filtered_args
 
 
+def reset_progress_bar_timing(progress_bar) -> None:
+    """Start measuring tqdm rate after warmup, preserving completed work."""
+    if progress_bar.disable:
+        return
+    completed = progress_bar.n
+    progress_bar.reset()
+    progress_bar.initial = progress_bar.n = progress_bar.last_print_n = completed
+    progress_bar.refresh()
+
+
 class LossRecorder:
     def __init__(self):
         self.loss_list: list[float] = []
