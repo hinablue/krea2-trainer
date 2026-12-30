@@ -32,12 +32,19 @@ def rope(pos: Tensor, dim: int, theta: float = 1e4, ntk: float = 1.0) -> Tensor:
 
 
 def ropeapply(xq: Tensor, xk: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
-    xq_ = xq.float().reshape(*xq.shape[:-1], -1, 1, 2)
-    xk_ = xk.float().reshape(*xk.shape[:-1], -1, 1, 2)
-    freqs = freqs[:, None, :, :, :]
-    xq_ = freqs[..., 0] * xq_[..., 0] + freqs[..., 1] * xq_[..., 1]
-    xk_ = freqs[..., 0] * xk_[..., 0] + freqs[..., 1] * xk_[..., 1]
-    return xq_.reshape(*xq.shape).to(xq.dtype), xk_.reshape(*xk.shape).to(xk.dtype)
+    roplen = freqs.shape[1]
+    cos = freqs[:, None, :, :, 0, 0]
+    sin = freqs[:, None, :, :, 1, 0]
+
+    def _rotate(x: Tensor) -> Tensor:
+        partial = roplen < x.shape[2]
+        x_img = x[:, :, :roplen] if partial else x
+        xf = x_img.float().reshape(*x_img.shape[:-1], -1, 2)
+        x0, x1 = xf.unbind(-1)
+        rotated = torch.stack((cos * x0 - sin * x1, sin * x0 + cos * x1), dim=-1).reshape(x_img.shape).to(x.dtype)
+        return torch.cat((rotated, x[:, :, roplen:]), dim=2) if partial else rotated
+
+    return _rotate(xq), _rotate(xk)
 
 
 def temb(
@@ -355,27 +362,62 @@ class SingleStreamDiT(nn.Module):
 
         # musubi training hooks
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_interval = 1
         self.blocks_to_swap = 0
         self.offloader = None
         # Geometry only: never cache activations affected by model/LoRA weights.
         # Not buffers, so native checkpoints retain exactly the same keys.
         self._training_metadata_cache = OrderedDict()
+        self._rope_cache = OrderedDict()
 
     def _apply(self, fn, recurse=True):
         self._training_metadata_cache.clear()
+        self._rope_cache.clear()
         return super()._apply(fn, recurse=recurse)
 
     @torch.no_grad()
+    def _prepare_image_rope(self, height: int, width: int, device: torch.device) -> Tensor:
+        """Cache image-only 2D RoPE keyed strictly by spatial geometry (independent of caption length)."""
+        rope_key = (height, width, device, tuple(self.posemb.axdims), self.posemb.theta, self.posemb.ntk)
+        cached = self._rope_cache.get(rope_key)
+        if cached is not None:
+            self._rope_cache.move_to_end(rope_key)
+            return cached
+        imglen = height * width
+        positions = torch.zeros(1, imglen, 3, device=device, dtype=torch.float32)
+        grid = positions.view(height, width, 3)
+        grid[..., 1] = torch.arange(height, device=device)[:, None]
+        grid[..., 2] = torch.arange(width, device=device)[None, :]
+        freqs = self.posemb(positions)
+        self._rope_cache[rope_key] = freqs
+        if len(self._rope_cache) > 32:
+            self._rope_cache.popitem(last=False)
+        return freqs
+
+    @torch.no_grad()
     def prepare_training_metadata(
-        self, height, width, text_lengths, device, *, paired=False, pad_to_multiple=256, image_only_head=True
+        self,
+        height,
+        width,
+        text_lengths,
+        device,
+        *,
+        paired=False,
+        pad_to_multiple=256,
+        image_only_head=True,
+        padded_text_width: int | None = None,
     ):
-        """Cache masks, CPU lengths and RoPE for at most eight training shapes."""
+        """Cache masks, CPU lengths and image-only RoPE for at most eight training shapes."""
         text_lengths = tuple(text_lengths)
         device = torch.device(device)
+        max_text = max(text_lengths) if padded_text_width is None else int(padded_text_width)
+        if max_text < max(text_lengths):
+            raise ValueError("padded_text_width must be at least max(text_lengths)")
         key = (
             height,
             width,
             text_lengths,
+            max_text,
             device,
             paired,
             pad_to_multiple,
@@ -391,11 +433,16 @@ class SingleStreamDiT(nn.Module):
             self._training_metadata_cache.move_to_end(key)
             return cached
         imglen = height * width
-        max_text = max(text_lengths)
         lengths = torch.tensor(text_lengths, device=device)
         text_mask = torch.arange(max_text, device=device)[None, :] < lengths[:, None]
+        # Under torch SDPA with image-only output head (no dropout), heterogeneous sequence
+        # lengths in a batch otherwise fall back to a 4D bool attn_mask (~6x slower than
+        # unmasked Flash/cuDNN SDPA). Per-sequence unmasked SDPA is mathematically identical
+        # on all valid tokens and produces zero gradients on masked padding tokens.
+        auto_split_varlen = self.attn_mode == "torch" and image_only_head and len(set(text_lengths)) > 1
+        use_split = self.split_attn or auto_split_varlen
         txt_params = AttentionParams.create_attention_params_from_mask(
-            self.attn_mode, self.split_attn, 0, text_mask, text_lengths=text_lengths
+            self.attn_mode, use_split, 0, text_mask, text_lengths=text_lengths
         )
         combined_lengths = text_lengths * (2 if paired else 1)
         combined_mask = torch.cat((text_mask, text_mask)) if paired else text_mask
@@ -403,25 +450,27 @@ class SingleStreamDiT(nn.Module):
         if padlen:
             combined_mask = F.pad(combined_mask, (0, padlen), value=False)
         main_params = AttentionParams.create_attention_params_from_mask(
-            self.attn_mode, self.split_attn, imglen, combined_mask, text_lengths=combined_lengths
+            self.attn_mode, use_split, imglen, combined_mask, text_lengths=combined_lengths
         )
-        # Coordinates are identical across the batch; RoPE broadcasts batch=1.
-        positions = torch.zeros(1, imglen + max_text + padlen, 3, device=device, dtype=torch.float32)
-        grid = positions[:, :imglen].view(height, width, 3)
-        grid[..., 1] = torch.arange(height, device=device)[:, None]
-        grid[..., 2] = torch.arange(width, device=device)[None, :]
-        metadata = TrainingAttentionMetadata(txt_params, main_params, self.posemb(positions), padlen, paired, image_only_head)
+        # Text and padding tokens have zero coordinates (identity RoPE), so RoPE only
+        # needs image token positions and remains cached across variable caption lengths.
+        img_freqs = self._prepare_image_rope(height, width, device)
+        metadata = TrainingAttentionMetadata(txt_params, main_params, img_freqs, padlen, paired, image_only_head)
         self._training_metadata_cache[key] = metadata
         if len(self._training_metadata_cache) > 8:
             self._training_metadata_cache.popitem(last=False)
         return metadata
 
-    def enable_gradient_checkpointing(self, cpu_offload: bool = False):
+    def enable_gradient_checkpointing(self, cpu_offload: bool = False, interval: int = 1):
         # cpu_offload is accepted for interface parity; not implemented for K2 yet.
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError("gradient_checkpointing_interval must be a positive integer")
         self.gradient_checkpointing = True
+        self.gradient_checkpointing_interval = interval
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_interval = 1
 
     # Block swap (CPU offloading of the main SingleStreamBlocks). Mirrors the other
     # musubi architectures: the trainer calls enable_block_swap + move_to_device_except_swap_blocks
@@ -524,7 +573,11 @@ class SingleStreamDiT(nn.Module):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
 
-            if self.gradient_checkpointing and self.training:
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and (index % self.gradient_checkpointing_interval == 0)
+            ):
                 combined = torch.utils.checkpoint.checkpoint(block, combined, tvec, freqs, attn_params, use_reentrant=False)
             else:
                 combined = block(combined, tvec, freqs, attn_params)

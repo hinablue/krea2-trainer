@@ -65,6 +65,22 @@ class FreshPerformanceTests(unittest.TestCase):
             self.assertEqual(argv, [])
             self.assertIn("TRAIN_PERFORMANCE", result.stderr)
 
+    def test_checkpoint_interval_and_log_loss_interval_launcher_forwarding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result, argv = self.launch(
+                Path(temp),
+                "throughput",
+                {"GRADIENT_CHECKPOINTING_INTERVAL": "2", "LOG_LOSS_EVERY_N_STEPS": "4"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(argv[argv.index("--gradient_checkpointing_interval") + 1], "2")
+            self.assertEqual(argv[argv.index("--log_loss_every_n_steps") + 1], "4")
+        for bad_var in ("GRADIENT_CHECKPOINTING_INTERVAL", "LOG_LOSS_EVERY_N_STEPS"):
+            with self.subTest(bad_var=bad_var), tempfile.TemporaryDirectory() as temp:
+                result, argv = self.launch(Path(temp), "balanced", {bad_var: "0"})
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(argv, [])
+
 
 class FreshBenchmarkCLITests(unittest.TestCase):
     @staticmethod

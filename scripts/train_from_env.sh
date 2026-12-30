@@ -49,6 +49,8 @@ ENABLE_FP8="${ENABLE_FP8:-0}"
 COMPILE_MODE="${COMPILE_MODE:-max-autotune-no-cudagraphs}"
 COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-auto}"
 COMPILE_CACHE_SIZE_LIMIT="${COMPILE_CACHE_SIZE_LIMIT:-32}"
+GRADIENT_CHECKPOINTING_INTERVAL="${GRADIENT_CHECKPOINTING_INTERVAL:-1}"
+LOG_LOSS_EVERY_N_STEPS="${LOG_LOSS_EVERY_N_STEPS:-1}"
 REFRESH_TEXT_CACHE_EVERY_EPOCH="${REFRESH_TEXT_CACHE_EVERY_EPOCH:-0}"
 CACHE_TE_CAPTION_DROPOUT_RATE="${CACHE_TE_CAPTION_DROPOUT_RATE:-0.0}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -84,6 +86,14 @@ if [[ "${cli_epoch_limit}" == 1 && ( "${cli_step_limit}" == 1 || -n "${MAX_TRAIN
 fi
 if [[ -n "${MAX_TRAIN_STEPS:-}" && ! "${MAX_TRAIN_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
   echo "[ERROR] MAX_TRAIN_STEPS must be a positive integer." >&2
+  exit 2
+fi
+if [[ ! "${GRADIENT_CHECKPOINTING_INTERVAL}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[ERROR] GRADIENT_CHECKPOINTING_INTERVAL must be a positive integer." >&2
+  exit 2
+fi
+if [[ ! "${LOG_LOSS_EVERY_N_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[ERROR] LOG_LOSS_EVERY_N_STEPS must be a positive integer." >&2
   exit 2
 fi
 
@@ -151,6 +161,12 @@ fi
 if [[ "${ENABLE_COMPILE}" == 1 ]]; then
   export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-2}"
   TRAIN_ARGS+=(--compile --compile_mode "${COMPILE_MODE}" --compile_dynamic "${COMPILE_DYNAMIC}" --compile_cache_size_limit "${COMPILE_CACHE_SIZE_LIMIT}")
+fi
+if [[ "${GRADIENT_CHECKPOINTING_INTERVAL}" != "1" ]]; then
+  TRAIN_ARGS+=(--gradient_checkpointing_interval "${GRADIENT_CHECKPOINTING_INTERVAL}")
+fi
+if [[ "${LOG_LOSS_EVERY_N_STEPS}" != "1" ]]; then
+  TRAIN_ARGS+=(--log_loss_every_n_steps "${LOG_LOSS_EVERY_N_STEPS}")
 fi
 printf '[INFO] Fresh training profile defaults: performance=%s compile=%s mode=%s dynamic=%s fp8=%s; gradient checkpointing retained; extra CLI overrides follow.\n' \
   "${TRAIN_PERFORMANCE}" "${ENABLE_COMPILE}" "${COMPILE_MODE}" "${COMPILE_DYNAMIC}" "${ENABLE_FP8}"

@@ -577,8 +577,19 @@ class Krea2NetworkTrainer(NetworkTrainer):
             vl_embed = vl_embed[:pairs]
         txt_seq_lens = [x.shape[0] for x in vl_embed]
         max_len = max(txt_seq_lens)
+        has_dropout = False
+        unwrapped = accelerator.unwrap_model(model)
+        if prepare_metadata is not None:
+            network_args = parse_cli_key_value_args(getattr(args, "network_args", None))
+            has_dropout = bool(getattr(args, "network_dropout", None)) or any(
+                value not in (None, 0, False) for key, value in network_args.items() if key.endswith("dropout")
+            )
+        # Bucket text padding width to multiples of 32 under torch.compile (without dropout)
+        # so text-fusion projections see only a handful of shapes across variable captions.
+        compile_active = bool(getattr(args, "compile", False))
+        padded_txt_len = ((max_len + 31) // 32) * 32 if (prepare_metadata is not None and compile_active and not has_dropout) else max_len
         context = torch.stack(
-            [x if x.shape[0] == max_len else F.pad(x, (0, 0, 0, 0, 0, max_len - x.shape[0])) for x in vl_embed]
+            [x if x.shape[0] == padded_txt_len else F.pad(x, (0, 0, 0, 0, 0, padded_txt_len - x.shape[0])) for x in vl_embed]
         ).to(device=device, dtype=network_dtype)
         inputs = dict(
             img=img_tokens.to(device=device, dtype=network_dtype),
@@ -590,14 +601,16 @@ class Krea2NetworkTrainer(NetworkTrainer):
         if prepare_metadata is not None:
             # Keep compiled/non-SDPA shape padding unchanged. Eager SDPA can
             # omit masked dummy tokens from projections and MLPs as well.
-            unwrapped = accelerator.unwrap_model(model)
-            network_args = parse_cli_key_value_args(getattr(args, "network_args", None))
-            has_dropout = bool(getattr(args, "network_dropout", None)) or any(
-                value not in (None, 0, False) for key, value in network_args.items() if key.endswith("dropout")
-            )
-            padding = 256 if getattr(args, "compile", False) or unwrapped.attn_mode != "torch" or has_dropout else 1
+            padding = 256 if compile_active or unwrapped.attn_mode != "torch" or has_dropout else 1
             inputs["training_metadata"] = prepare_metadata(
-                h_, w_, txt_seq_lens, device, paired=pairs is not None, pad_to_multiple=padding, image_only_head=not has_dropout
+                h_,
+                w_,
+                txt_seq_lens,
+                device,
+                paired=pairs is not None,
+                pad_to_multiple=padding,
+                image_only_head=not has_dropout,
+                padded_text_width=padded_txt_len,
             )
         else:
             # Compatibility with small/custom DiTs implementing the native API.

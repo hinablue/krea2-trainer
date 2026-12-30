@@ -1573,10 +1573,16 @@ class NetworkTrainer:
 
         Returns False if training should stop early (e.g. `--show_timesteps`).
         """
+        for opt_name in ("gradient_checkpointing_interval", "log_loss_every_n_steps"):
+            opt_val = getattr(args, opt_name, 1)
+            if isinstance(opt_val, bool) or not isinstance(opt_val, int) or opt_val < 1:
+                raise ValueError(f"--{opt_name} must be a positive integer")
+
         if torch.cuda.is_available():
             if args.cuda_allow_tf32:
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.allow_tf32 = True
+                torch.set_float32_matmul_precision("high")
                 logger.info("Enabled TF32 on CUDA / CUDAでTF32を有効化しました")
             if args.cuda_cudnn_benchmark:
                 torch.backends.cudnn.benchmark = True
@@ -1798,7 +1804,16 @@ class NetworkTrainer:
             accelerator.print(f"load network weights from {args.network_weights}: {info}")
 
         if args.gradient_checkpointing:
-            transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            ckpt_interval = getattr(args, "gradient_checkpointing_interval", 1)
+            try:
+                transformer.enable_gradient_checkpointing(
+                    args.gradient_checkpointing_cpu_offload,
+                    interval=ckpt_interval,
+                )
+            except TypeError:
+                if ckpt_interval != 1:
+                    raise ValueError("This transformer does not support --gradient_checkpointing_interval != 1")
+                transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
             network.enable_gradient_checkpointing()  # may have no effect
 
         # net_kwargs is reconstructed in the metadata phase from args.network_args
@@ -2023,6 +2038,7 @@ class NetworkTrainer:
             "ss_num_batches_per_epoch": len(train_dataloader),
             "ss_num_epochs": num_train_epochs,
             "ss_gradient_checkpointing": args.gradient_checkpointing,
+            "ss_gradient_checkpointing_interval": getattr(args, "gradient_checkpointing_interval", 1),
             "ss_gradient_checkpointing_cpu_offload": args.gradient_checkpointing_cpu_offload,
             "ss_gradient_accumulation_steps": args.gradient_accumulation_steps,
             "ss_max_train_steps": args.max_train_steps,
@@ -2235,6 +2251,45 @@ class NetworkTrainer:
 
             accelerator.unwrap_model(network).on_epoch_start(transformer)
 
+            log_loss_interval = getattr(args, "log_loss_every_n_steps", 1)
+            pending_loss_entries = []
+
+            def flush_pending_losses():
+                if not pending_loss_entries:
+                    return
+                if len(pending_loss_entries) == 1:
+                    scalar_losses = [pending_loss_entries[0][2].item()]
+                else:
+                    scalar_losses = torch.stack([entry[2] for entry in pending_loss_entries]).cpu().tolist()
+                last_loss = scalar_losses[-1]
+                _, _, _, last_metrics, last_gstep, last_max_mean = pending_loss_entries[-1]
+                for (ep, st, _, _, _, _), val in zip(pending_loss_entries, scalar_losses):
+                    loss_recorder.add(epoch=ep, step=st, loss=val)
+                pending_loss_entries.clear()
+
+                avr_loss: float = loss_recorder.moving_average
+                logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}
+                if args.scale_weight_norms and last_max_mean is not None:
+                    progress_bar.set_postfix(**{**last_max_mean, **logs})
+                else:
+                    progress_bar.set_postfix(**logs)
+
+                if len(accelerator.trackers) > 0:
+                    step_logs = self.generate_step_logs(
+                        args,
+                        last_loss,
+                        avr_loss,
+                        lr_scheduler,
+                        lr_descriptions,
+                        optimizer,
+                        keys_scaled,
+                        mean_norm,
+                        maximum_norm,
+                    )
+                    step_logs.update(last_metrics)
+                    step_logs.update(self.extra_step_logs(args, step_logs))
+                    accelerator.log(step_logs, step=last_gstep)
+
             batches = self._step_profiler.iter_batches(train_dataloader) if self._step_profiler else train_dataloader
             for step, batch in enumerate(batches):
                 if self._step_profiler is not None:
@@ -2338,22 +2393,21 @@ class NetworkTrainer:
                         optimizer_train_fn()
 
                 with self.profile_phase("logging"):
-                    current_loss = loss.detach().item()
-                    loss_recorder.add(epoch=epoch, step=step, loss=current_loss)
-                    avr_loss: float = loss_recorder.moving_average
-                    logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}
-                    progress_bar.set_postfix(**logs)
-
-                    if args.scale_weight_norms:
-                        progress_bar.set_postfix(**{**max_mean_logs, **logs})
-
-                    if len(accelerator.trackers) > 0:
-                        logs = self.generate_step_logs(
-                            args, current_loss, avr_loss, lr_scheduler, lr_descriptions, optimizer, keys_scaled, mean_norm, maximum_norm
+                    pending_loss_entries.append(
+                        (
+                            epoch,
+                            step,
+                            loss.detach(),
+                            loss_metrics,
+                            global_step,
+                            max_mean_logs if args.scale_weight_norms else None,
                         )
-                        logs.update(loss_metrics)
-                        logs.update(self.extra_step_logs(args, logs))
-                        accelerator.log(logs, step=global_step)
+                    )
+                    should_flush_loss = accelerator.sync_gradients and (
+                        global_step % log_loss_interval == 0 or global_step >= args.max_train_steps
+                    )
+                    if should_flush_loss:
+                        flush_pending_losses()
 
                 if self._step_profiler is not None:
                     self._step_profiler.end_step(
@@ -2362,6 +2416,8 @@ class NetworkTrainer:
                     )
                 if global_step >= args.max_train_steps:
                     break
+
+            flush_pending_losses()
 
             if len(accelerator.trackers) > 0:
                 logs = {"loss/epoch": loss_recorder.moving_average}

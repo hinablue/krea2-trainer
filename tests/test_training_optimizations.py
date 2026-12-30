@@ -281,6 +281,73 @@ class ModelOptimizationTests(unittest.TestCase):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
 
+    def test_rope_cache_is_decoupled_from_variable_caption_lengths(self):
+        model, _, _ = tiny_model()
+        keys = set(model.state_dict())
+        with patch.object(model.posemb, "forward", wraps=model.posemb.forward) as posemb:
+            for txt_len in range(1, 20):
+                meta = model.prepare_training_metadata(2, 3, (txt_len,), "cpu", pad_to_multiple=1)
+                self.assertEqual(meta.freqs.shape[1], 6)
+            self.assertEqual(posemb.call_count, 1)
+        model.float()
+        self.assertFalse(model._rope_cache)
+        self.assertEqual(set(model.state_dict()), keys)
+
+    def test_compiled_text_bucketing_and_auto_varlen_split_preserve_numerics(self):
+        model, policy, _ = tiny_model()
+        img, context, times, pos, mask = inputs(lengths=(3, 5))
+        trainer = Krea2NetworkTrainer()
+        accelerator = SimpleNamespace(device=torch.device("cpu"), unwrap_model=lambda m: m, autocast=nullcontext)
+        batch = {"latents": torch.zeros(2, 2, 1, 4, 6), "krea2_vl_embed": [context[0, :3], context[1, :5]]}
+        prepared_inputs, _, _, _, _ = trainer._prepare_dit_inputs(
+            SimpleNamespace(network_dropout=None, network_args=None, compile=True),
+            accelerator,
+            model,
+            batch,
+            torch.zeros_like(batch["latents"]),
+            torch.zeros_like(batch["latents"]),
+            times * 1000,
+            torch.float32,
+        )
+        self.assertEqual(prepared_inputs["context"].shape[1], 32)
+        meta = prepared_inputs["training_metadata"]
+        self.assertTrue(meta.text.split_attn)
+        self.assertTrue(meta.combined.split_attn)
+        with ScalarReads() as reads:
+            actual = model(img, prepared_inputs["context"], times, None, training_metadata=meta)
+            grads = torch.autograd.grad(actual.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(reads.count, 0)
+        expected = legacy_forward(model, img.clone().requires_grad_(), context.clone().requires_grad_(), times, pos, mask)
+        expected_grads = torch.autograd.grad(expected.square().mean(), tuple(policy.parameters()))
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        for a, b in zip(grads, expected_grads):
+            torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
+
+    def test_selective_gradient_checkpointing_interval_halves_checkpoints_with_exact_grads(self):
+        model, policy, _ = tiny_model()
+        img, context, times, _, _ = inputs(lengths=(3, 5))
+        meta = model.prepare_training_metadata(2, 3, (3, 5), "cpu", pad_to_multiple=1)
+
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                model.enable_gradient_checkpointing(interval=bad)
+
+        model.enable_gradient_checkpointing(interval=1)
+        with patch("torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as ckpt1:
+            out1 = model(img, context, times, None, training_metadata=meta)
+            grads1 = torch.autograd.grad(out1.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(ckpt1.call_count, 2)
+
+        model.enable_gradient_checkpointing(interval=2)
+        with patch("torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as ckpt2:
+            out2 = model(img, context, times, None, training_metadata=meta)
+            grads2 = torch.autograd.grad(out2.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(ckpt2.call_count, 1)
+
+        torch.testing.assert_close(out2, out1, rtol=0, atol=0)
+        for g1, g2 in zip(grads1, grads2):
+            torch.testing.assert_close(g2, g1, rtol=0, atol=0)
+
 
 class TQDOptimizationTests(unittest.TestCase):
     def test_trainer_identity_weights_and_optional_metrics(self):
