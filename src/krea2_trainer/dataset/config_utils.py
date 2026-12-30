@@ -85,6 +85,7 @@ class DatasetBlueprint:
 @dataclass
 class DatasetGroupBlueprint:
     datasets: Sequence[DatasetBlueprint]
+    merge_buckets: bool = False
 
 
 @dataclass
@@ -149,6 +150,10 @@ class ConfigSanitizer:
     # options handled by argparse but not handled by user config
     ARGPARSE_SPECIFIC_SCHEMA = {
         "debug_dataset": bool,
+        "merge_dataset_buckets": bool,
+    }
+    GENERAL_DISTINCT_SCHEMA = {
+        "merge_buckets": bool,
     }
 
     def __init__(self) -> None:
@@ -171,6 +176,7 @@ class ConfigSanitizer:
 
         self.general_schema = self.__merge_dict(
             self.DATASET_ASCENDABLE_SCHEMA,
+            self.GENERAL_DISTINCT_SCHEMA,
         )
         self.user_config_validator = Schema(
             {
@@ -241,7 +247,10 @@ class BlueprintGenerator:
             )
             dataset_blueprints.append(DatasetBlueprint(is_image_dataset, params))
 
-        dataset_group_blueprint = DatasetGroupBlueprint(dataset_blueprints)
+        merge_buckets = bool(general_config.get("merge_buckets", False)) or bool(
+            argparse_config.get("merge_dataset_buckets", False)
+        )
+        dataset_group_blueprint = DatasetGroupBlueprint(dataset_blueprints, merge_buckets=merge_buckets)
 
         return Blueprint(dataset_group_blueprint)
 
@@ -359,7 +368,13 @@ def generate_dataset_group_by_blueprint(
         if training:
             dataset.prepare_for_training(num_timestep_buckets=num_timestep_buckets)
 
-    return DatasetGroup(datasets)
+    return DatasetGroup(
+        datasets,
+        merge_buckets=training and getattr(dataset_group_blueprint, "merge_buckets", False),
+        num_timestep_buckets=num_timestep_buckets,
+        seed=seed,
+        shared_epoch=shared_epoch,
+    )
 
 
 def load_user_config(file: str) -> dict:

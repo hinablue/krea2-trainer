@@ -14,9 +14,23 @@ ROOT = launcher_fixtures.ROOT
 
 
 class FreshPerformanceTests(unittest.TestCase):
+    def test_progress_rate_excludes_warmup_without_losing_a_step(self):
+        from io import StringIO
+        from tqdm import tqdm
+        from krea2_trainer.utils.train_utils import reset_progress_bar_timing
+
+        with tqdm(total=12, file=StringIO(), smoothing=0) as bar:
+            bar.update(1)
+            reset_progress_bar_timing(bar)
+            self.assertEqual((bar.n, bar.initial, bar.last_print_n, bar.total), (1, 1, 1, 12))
+            bar.update(1)
+            self.assertEqual(bar.n, 2)
+        with tqdm(total=12, disable=True) as bar:
+            reset_progress_bar_timing(bar)
+
     def launch(self, directory, performance=None, overrides=None, mode="tqd"):
         env, log = launcher_fixtures.TrainingLauncherTests().base_env(directory)
-        for key in ("TRAIN_PERFORMANCE", "ENABLE_COMPILE", "ENABLE_FP8", "COMPILE_MODE", "COMPILE_DYNAMIC"):
+        for key in ("TRAIN_PERFORMANCE", "ENABLE_COMPILE", "ENABLE_FP8", "ENABLE_FP8_SCALED_MM", "COMPILE_MODE", "COMPILE_DYNAMIC"):
             env.pop(key, None)
         env.update(TRAIN_MODE=mode, CACHE_MODE="none")
         if performance is not None:
@@ -58,12 +72,44 @@ class FreshPerformanceTests(unittest.TestCase):
             self.assertNotIn("--compile", argv)
             self.assertIn("performance=throughput compile=0", result.stdout)
 
+    def test_native_fp8_explicit_opt_in_reaches_trainer(self):
+        from krea2_trainer.krea2_train_network import krea2_setup_parser
+        from krea2_trainer.training.parser_common import setup_parser_common
+
+        for key in ("ENABLE_FP8", "ENABLE_FP8_SCALED_MM"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as temp:
+                result, argv = self.launch(Path(temp), "throughput", {key: "1"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = krea2_setup_parser(setup_parser_common()).parse_args(argv[argv.index("-m") + 2:])
+                self.assertTrue(args.fp8_base and args.fp8_scaled)
+                self.assertEqual(args.fp8_scaled_mm, key == "ENABLE_FP8_SCALED_MM")
+        with tempfile.TemporaryDirectory() as temp:
+            result, argv = self.launch(Path(temp), overrides={"ENABLE_FP8_SCALED_MM": "typo"})
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(argv)
+
     def test_bad_profile_fails_before_execution(self):
         with tempfile.TemporaryDirectory() as temp:
             result, argv = self.launch(Path(temp), "unknown")
             self.assertEqual(result.returncode, 2)
             self.assertEqual(argv, [])
             self.assertIn("TRAIN_PERFORMANCE", result.stderr)
+
+    def test_checkpoint_interval_and_log_loss_interval_launcher_forwarding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result, argv = self.launch(
+                Path(temp),
+                "throughput",
+                {"GRADIENT_CHECKPOINTING_INTERVAL": "2", "LOG_LOSS_EVERY_N_STEPS": "4"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(argv[argv.index("--gradient_checkpointing_interval") + 1], "2")
+            self.assertEqual(argv[argv.index("--log_loss_every_n_steps") + 1], "4")
+        for bad_var in ("GRADIENT_CHECKPOINTING_INTERVAL", "LOG_LOSS_EVERY_N_STEPS"):
+            with self.subTest(bad_var=bad_var), tempfile.TemporaryDirectory() as temp:
+                result, argv = self.launch(Path(temp), "balanced", {bad_var: "0"})
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(argv, [])
 
 
 class FreshBenchmarkCLITests(unittest.TestCase):
@@ -100,6 +146,8 @@ class FreshBenchmarkCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--training-mode {standard,tqd}", result.stdout)
         self.assertIn("--variant {eager,compiled}", result.stdout)
+        self.assertIn("--precision {bf16,fp8-storage,fp8-mm}", result.stdout)
+        self.assertIn("--checkpoint-interval", result.stdout)
         self.assertNotIn("--post_training", result.stdout)
 
     def test_unbounded_request_rejected_before_output_or_model_access(self):

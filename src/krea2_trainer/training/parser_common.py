@@ -18,6 +18,16 @@ from krea2_trainer.training.profiling import nonnegative_int
 logger = logging.getLogger(__name__)
 
 
+def _positive_int_arg(value):
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"'{value}' must be a positive integer") from exc
+    if str(parsed) != str(value).strip() or parsed < 1:
+        raise argparse.ArgumentTypeError(f"'{value}' must be a positive integer (>= 1)")
+    return parsed
+
+
 def _int_or_float(value):
     if value.endswith("%"):
         try:
@@ -45,6 +55,11 @@ def _add_general_args(parser: argparse.ArgumentParser) -> None:
         type=pathlib.Path,
         default=None,
         help="config file for dataset / データセットの設定ファイル",
+    )
+    parser.add_argument(
+        "--merge_dataset_buckets",
+        action="store_true",
+        help="Merge aspect-ratio buckets across multiple [[datasets]] entries during training to avoid fragmented small batches.",
     )
 
 
@@ -191,9 +206,22 @@ def _add_training_args(parser: argparse.ArgumentParser) -> None:
         "--gradient_checkpointing", action="store_true", help="enable gradient checkpointing / gradient checkpointingを有効にする"
     )
     parser.add_argument(
+        "--gradient_checkpointing_interval",
+        type=_positive_int_arg,
+        default=1,
+        help="Checkpoint every Nth DiT block when --gradient_checkpointing is active (default: 1 = all blocks; "
+        "2 = every other block, trading memory for less recomputation). H2D-only streamed blocks always checkpoint.",
+    )
+    parser.add_argument(
         "--gradient_checkpointing_cpu_offload",
         action="store_true",
         help="enable CPU offloading of activation for gradient checkpointing / gradient checkpointing時に活性化のCPUオフロードを有効にする",
+    )
+    parser.add_argument(
+        "--log_loss_every_n_steps",
+        type=_positive_int_arg,
+        default=1,
+        help="Batch GPU-to-CPU scalar loss synchronization every N optimizer updates (default: 1).",
     )
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -487,9 +515,45 @@ def _add_timestep_args(parser: argparse.ArgumentParser) -> None:
         help="Maximum TQD Beta concentration for samples with strongly imbalanced structure/detail scores.",
     )
     parser.add_argument(
+        "--tqd_max_skew",
+        type=float,
+        default=0.5,
+        help="Maximum Beta mean shift away from 0.5 in (0, 0.5] (e.g. 0.42 prevents extreme |s-d|=1 draws from collapsing into pure white noise).",
+    )
+    parser.add_argument(
         "--tqd_quality_weighting",
         action="store_true",
-        help="Apply mean-one per-sample quality weights max(structure_score, detail_score), approximating TQD sample retention without changing batch cardinality.",
+        help="Apply mean-one per-sample TQD quality weights without changing batch cardinality.",
+    )
+    parser.add_argument(
+        "--tqd_quality_mode",
+        choices=["max", "mean", "timestep"],
+        default="max",
+        help="TQD quality function: 'max' = max(s,d), 'mean' = (s+d)/2, 'timestep' = u*s + (1-u)*d coupled to drawn noise quantile.",
+    )
+    parser.add_argument(
+        "--tqd_quality_norm",
+        choices=["auto", "global", "batch"],
+        default="auto",
+        help="Normalize TQD weights by dataset-wide expectation ('global', active even at batch_size=1) or per-microbatch mean ('batch'). 'auto' uses global when dataset scores exist.",
+    )
+    parser.add_argument(
+        "--tqd_quality_power",
+        type=float,
+        default=1.0,
+        help="Exponent gamma > 0 applied to TQD quality scores before mean-one normalization (default: 1.0).",
+    )
+    parser.add_argument(
+        "--loss_type",
+        choices=["mse", "charbonnier", "huber"],
+        default="mse",
+        help="Flow-matching velocity loss type: 'mse' (default), 'charbonnier' (pseudo-Huber), or 'huber'.",
+    )
+    parser.add_argument(
+        "--loss_huber_delta",
+        type=float,
+        default=0.1,
+        help="Delta parameter (> 0) for 'charbonnier' or 'huber' velocity loss (default: 0.1).",
     )
     parser.add_argument(
         "--weighting_scheme",

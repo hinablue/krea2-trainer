@@ -223,6 +223,7 @@ def validate_post_training_args(args):
         "turbo_dit",
         "turbo_dit_cache",
         "tqd_quality_weighting",
+        "merge_dataset_buckets",
     )
     for key in forbidden:
         if getattr(args, key, None):
@@ -232,14 +233,23 @@ def validate_post_training_args(args):
             )
     if getattr(args, "timestep_sampling", "") == "tqd_krea2_shift":
         raise ValueError("Post-training cannot use TQD timestep sampling")
-    if getattr(args, "tqd_kappa_base", 2.0) != 2.0 or getattr(args, "tqd_kappa_max", 8.0) != 8.0:
-        raise ValueError("Post-training cannot use TQD concentration options")
+    if (
+        getattr(args, "tqd_kappa_base", 2.0) != 2.0
+        or getattr(args, "tqd_kappa_max", 8.0) != 8.0
+        or getattr(args, "tqd_max_skew", 0.5) != 0.5
+        or getattr(args, "tqd_quality_mode", "max") != "max"
+        or getattr(args, "tqd_quality_norm", "auto") != "auto"
+        or getattr(args, "tqd_quality_power", 1.0) != 1.0
+    ):
+        raise ValueError("Post-training cannot use TQD concentration or quality options")
+    if getattr(args, "loss_type", "mse") != "mse" or getattr(args, "loss_huber_delta", 0.1) != 0.1:
+        raise ValueError("Post-training objectives require standard MSE velocity error (--loss_type mse)")
     if getattr(args, "num_timestep_buckets", None) is not None:
         raise ValueError("Post-training preference datasets do not support --num_timestep_buckets")
     if getattr(args, "base_weights", None):
         if getattr(args, "reference_lora", None):
             raise ValueError("--reference_lora cannot be combined with --base_weights")
-        if getattr(args, "fp8_base", False) or getattr(args, "fp8_scaled", False):
+        if any(getattr(args, key, False) for key in ("fp8_base", "fp8_scaled", "fp8_scaled_mm")):
             raise ValueError("--base_weights merging is unsafe with FP8 post-training; use --reference_lora instead")
     if getattr(args, "base_weights_multiplier", None):
         if not getattr(args, "base_weights", None):
@@ -441,6 +451,8 @@ def build_reference_contract(args):
         },
     }
 
+    if getattr(args, "fp8_scaled_mm", False):
+        contract["settings"]["fp8_scaled_mm"] = True
     if args.post_training == "flow_cpo":
         # Do not change even the key set of the existing RFT/DPO version-1 contract.
         contract.pop("flow_dpo_beta")

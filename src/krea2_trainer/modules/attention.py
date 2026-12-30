@@ -38,6 +38,7 @@ class AttentionParams:
     max_seqlen: Optional[int] = None
     lengths_known: bool = False
     uniform_seqlen: Optional[int] = None
+    valid_lengths: Optional[tuple[int, ...]] = None
 
     @staticmethod
     def create_attention_params(attn_mode: Optional[str], split_attn: bool) -> "AttentionParams":
@@ -56,33 +57,32 @@ class AttentionParams:
             return AttentionParams(attn_mode, split_attn, None, None, None, None, None)
         else:
             # Note: attention_mask is only for text tokens, not including image tokens
+            known_lengths: Optional[tuple[int, ...]] = None
             if text_lengths is not None:
                 if len(text_lengths) != attention_mask.shape[0] or any(
                     length < 0 or length > attention_mask.shape[1] for length in text_lengths
                 ):
                     raise ValueError("Text lengths must match the mask batch and padded width")
-                seqlens = torch.tensor(
-                    [img_len + length for length in text_lengths], device=attention_mask.device, dtype=torch.int32
-                )
+                known_lengths = tuple(img_len + length for length in text_lengths)
+                seqlens = torch.tensor(known_lengths, device=attention_mask.device, dtype=torch.int32)
             else:
                 seqlens = attention_mask.sum(dim=1).to(torch.int32) + img_len  # [B]
             max_seqlen = attention_mask.shape[1] + img_len
 
             if split_attn:
-                # cu_seqlens is not needed for split attention
-                return AttentionParams(attn_mode, split_attn, img_len, attention_mask, seqlens, None, max_seqlen)
+                # cu_seqlens is not needed for split attention; keep CPU valid_lengths to avoid D2H syncs.
+                resolved = known_lengths if known_lengths is not None else tuple(seqlens.cpu().tolist())
+                return AttentionParams(
+                    attn_mode, split_attn, img_len, attention_mask, seqlens, None, max_seqlen, True, None, resolved
+                )
 
             if attn_mode == "torch":
                 # Resolve trimming once outside the blocks/checkpoint replay.
                 # Krea2 training supplies CPU shape metadata and needs no readback.
-                lengths = (
-                    tuple(img_len + length for length in text_lengths)
-                    if text_lengths is not None
-                    else tuple(seqlens.cpu().tolist())
-                )
+                lengths = known_lengths if known_lengths is not None else tuple(seqlens.cpu().tolist())
                 uniform = lengths[0] if lengths and all(length == lengths[0] for length in lengths) else None
                 mask = torch.nn.functional.pad(attention_mask, (img_len, 0), value=True)[:, None, None, :].bool()
-                return AttentionParams(attn_mode, split_attn, img_len, mask, seqlens, None, max_seqlen, True, uniform)
+                return AttentionParams(attn_mode, split_attn, img_len, mask, seqlens, None, max_seqlen, True, uniform, lengths)
 
             # Convert attention mask to cumulative sequence lengths for flash attention
             batch_size = attention_mask.shape[0]
@@ -141,12 +141,8 @@ def attention(
     if attn_params is None:
         attn_params = AttentionParams.create_attention_params("torch", False)
 
-    # GQA: q may carry more heads than k/v (e.g. Krea 2 = 48 query / 12 kv heads). flash and
-    # sageattn group heads natively inside the kernel (verified), so they ignore this. For the
-    # torch (SDPA) path we expand k/v to q's head count below instead of passing enable_gqa=True,
-    # because enable_gqa forces SDPA onto the slow math kernel (~7x slower than the fused kernels
-    # at K2 scale); the repeat is numerically identical. Revert to enable_gqa=True once PyTorch's
-    # fused (flash / mem-efficient) kernels gain native GQA support. (q/k/v here are [B, L, H, D].)
+    # Krea 2 uses 48 query and 12 KV heads. The SDPA path below selects native
+    # GQA for unmasked CUDA half types and expands KV for the other cases.
     enable_gqa = q.shape[-2] != k.shape[-2]
 
     # If split attn is False, attention mask is provided and all sequence lengths are same, we can trim the sequence
@@ -185,42 +181,56 @@ def attention(
 
     # Process each batch element with its valid sequence lengths
     if attn_params.split_attn:
-        if attn_params.seqlens is None:
+        if attn_params.seqlens is None and attn_params.valid_lengths is None:
             # If no seqlens provided, assume all tokens are valid
             attn_params = AttentionParams.create_attention_params(attn_params.attn_mode, True)  # do not in-place modify
-            attn_params.seqlens = torch.tensor([q.shape[1]] * q.shape[0], device=q.device)
+            attn_params.valid_lengths = (q.shape[1],) * q.shape[0]
             attn_params.max_seqlen = q.shape[1]
-        q = [transpose_fn(q[i : i + 1, : attn_params.seqlens[i]]) for i in range(len(q))]
-        k = [transpose_fn(k[i : i + 1, : attn_params.seqlens[i]]) for i in range(len(k))]
-        v = [transpose_fn(v[i : i + 1, : attn_params.seqlens[i]]) for i in range(len(v))]
+        slice_lengths = attn_params.valid_lengths if attn_params.valid_lengths is not None else attn_params.seqlens
+        q = [transpose_fn(q[i : i + 1, : slice_lengths[i]]) for i in range(len(q))]
+        k = [transpose_fn(k[i : i + 1, : slice_lengths[i]]) for i in range(len(k))]
+        v = [transpose_fn(v[i : i + 1, : slice_lengths[i]]) for i in range(len(v))]
     else:
         q = transpose_fn(q)
         k = transpose_fn(k)
         v = transpose_fn(v)
 
     if attn_params.attn_mode == "torch":
+        def _torch_sdpa(qi: torch.Tensor, ki: torch.Tensor, vi: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+            if enable_gqa:
+                # PyTorch 2.5+ fused FlashAttention & cuDNN SDPA kernels natively support
+                # unmasked GQA on CUDA fp16/bf16 without 4x K/V replication. With an explicit
+                # attn_mask (or on CPU/fp32), expand k/v heads to avoid the slow math fallback.
+                if (
+                    mask is None
+                    and qi.is_cuda
+                    and qi.dtype in (torch.float16, torch.bfloat16)
+                    and qi.shape[1] % ki.shape[1] == 0
+                ):
+                    return torch.nn.functional.scaled_dot_product_attention(
+                        qi, ki, vi, dropout_p=drop_rate, enable_gqa=True
+                    )
+                g = qi.shape[1] // ki.shape[1]  # [B, H, L, D] -> heads at dim 1
+                ki = ki.repeat_interleave(g, dim=1)
+                vi = vi.repeat_interleave(g, dim=1)
+            return torch.nn.functional.scaled_dot_product_attention(qi, ki, vi, attn_mask=mask, dropout_p=drop_rate)
+
         if attn_params.split_attn:
             x = []
             for i in range(len(q)):
                 qi, ki, vi = q[i], k[i], v[i]
-                if enable_gqa:  # expand k/v heads to avoid SDPA's slow enable_gqa math path
-                    g = qi.shape[1] // ki.shape[1]  # [B, H, L, D] -> heads at dim 1
-                    ki = ki.repeat_interleave(g, dim=1)
-                    vi = vi.repeat_interleave(g, dim=1)
-                x_i = torch.nn.functional.scaled_dot_product_attention(qi, ki, vi, dropout_p=drop_rate)
+                x_i = _torch_sdpa(qi, ki, vi, None)
                 q[i] = None
                 k[i] = None
                 v[i] = None
-                x.append(pad_fn(x_i, attn_params.max_seqlen))  # B, H, L, D
+                if x_i.shape[-2] < attn_params.max_seqlen:
+                    x_i = pad_fn(x_i, attn_params.max_seqlen)
+                x.append(x_i)  # B, H, L, D
             x = torch.cat(x, dim=0)
             q, k, v = None, None, None
 
         else:
-            if enable_gqa:  # expand k/v heads to avoid SDPA's slow enable_gqa math path
-                g = q.shape[1] // k.shape[1]  # [B, H, L, D] -> heads at dim 1
-                k = k.repeat_interleave(g, dim=1)
-                v = v.repeat_interleave(g, dim=1)
-            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_params.attention_mask, dropout_p=drop_rate)
+            x = _torch_sdpa(q, k, v, attn_params.attention_mask)
             q, k, v = None, None, None
 
     elif attn_params.attn_mode == "xformers":

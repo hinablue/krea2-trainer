@@ -45,6 +45,8 @@ def main():
     parser.add_argument("--dit", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New isolated experiment directory")
     parser.add_argument("--variant", choices=("eager", "compiled"), default="compiled")
+    parser.add_argument("--precision", choices=("bf16", "fp8-storage", "fp8-mm"), default="bf16")
+    parser.add_argument("--checkpoint-interval", type=int, choices=range(1, 29), default=1, metavar="1..28")
     parser.add_argument("--training-mode", choices=("standard", "tqd"), default="tqd")
     parser.add_argument("--steps", type=int, default=8, help="Measured steps, in addition to warmup")
     parser.add_argument("--warmup", type=int, default=4)
@@ -102,14 +104,19 @@ def main():
         "--cuda_allow_tf32", "--cuda_cudnn_benchmark",
     ]
     if cli.training_mode == "tqd":
-        arguments.append("--tqd_quality_weighting")
+        arguments += ["--tqd_quality_weighting", "--tqd_quality_mode", "timestep", "--tqd_max_skew", "0.42"]
+    arguments += ["--gradient_checkpointing_interval", str(cli.checkpoint_interval)]
+    if cli.precision != "bf16":
+        arguments += ["--fp8_base", "--fp8_scaled"]
+    if cli.precision == "fp8-mm":
+        arguments.append("--fp8_scaled_mm")
     if cli.variant == "compiled":
         arguments += ["--compile", "--compile_mode", "max-autotune-no-cudagraphs",
                       "--compile_dynamic", "auto", "--compile_cache_size_limit", "32"]
     if cli.profile:
         arguments += ["--profile_steps", str(cli.steps), "--profile_warmup_steps", str(cli.warmup)]
 
-    moments, losses, frozen, final_memory = [], [], [], {}
+    moments, losses, frozen, final_memory, base_stats = [], [], [], {}, {}
     original_add = train_utils.LossRecorder.add
     original_start = Krea2NetworkTrainer.on_train_start
 
@@ -130,6 +137,18 @@ def main():
         original_start(trainer, args, accelerator, network, transformer, optimizer)
         base = accelerator.unwrap_model(transformer)
         base_parameters = tuple(base.parameters())
+        fp8_weights = [p for p in base_parameters if p.dtype == torch.float8_e4m3fn]
+        expected = 0 if cli.precision == "bf16" else 8 * 28
+        if len(fp8_weights) != expected:
+            raise AssertionError(f"Expected {expected} FP8 block projections, got {len(fp8_weights)}")
+        scales = [buf for key, buf in base.named_buffers() if key.endswith(".scale_weight")]
+        if len(scales) != expected or args.fp8_scaled_mm != (cli.precision == "fp8-mm"):
+            raise AssertionError("Loaded quantization differs from the requested precision")
+        if args.fp8_scaled_mm and any(s.numel() != 1 or s.dtype != torch.float32 for s in scales):
+            raise AssertionError("Native FP8 benchmark did not load tensorwise FP32 scales")
+        if base.gradient_checkpointing_interval != cli.checkpoint_interval or not base.gradient_checkpointing:
+            raise AssertionError("Requested gradient checkpointing was not enabled")
+        base_stats.update(fp8_projections=len(fp8_weights), fp8_scale_bytes=sum(s.nbytes for s in scales))
         if any(parameter.requires_grad for parameter in base_parameters):
             raise AssertionError("Base parameters must be frozen")
         base_ids = {id(parameter) for parameter in base_parameters}
@@ -183,8 +202,12 @@ def main():
     result = {
         "scope": "real RAW fresh training with synthetic caches; not real-data convergence/quality evidence",
         "variant": cli.variant, "training_mode": cli.training_mode, "resolution": cli.resolution,
+        "precision": cli.precision, "checkpoint_interval": cli.checkpoint_interval,
+        "frozen_parameter_bytes": sum(p.numel() * p.element_size() for p, _ in frozen),
+        **base_stats,
         "batch_size": 1, "rank": 32, "alpha": 16, "optimizer": "Adopt_adv", "seed": cli.seed,
         "source_module": trainer_module.__file__, "torch": torch.__version__, "gpu": torch.cuda.get_device_name(0),
+        "cuda": torch.version.cuda, "capability": torch.cuda.get_device_capability(0),
         "timing_boundary": "native LossRecorder.add after existing loss.item synchronization; consecutive complete steps",
         "profile_enabled": cli.profile, "warmup_steps": cli.warmup, "measured_steps": cli.steps,
         "optimizer_updates": total_steps, "step_wall_ms": times, "median_ms": statistics.median(times),
@@ -199,7 +222,8 @@ def main():
     }
     (cli.output / "benchmark.json").write_text(json.dumps(result, indent=2, default=str, allow_nan=False) + "\n")
     print("FRESH_BENCHMARK=" + json.dumps({key: result[key] for key in (
-        "variant", "training_mode", "median_ms", "p95_ms", "peak_allocated_bytes", "optimizer_updates"
+        "variant", "precision", "checkpoint_interval", "training_mode", "median_ms", "p95_ms",
+        "peak_allocated_bytes", "optimizer_updates"
     )}))
 
 

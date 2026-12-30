@@ -130,6 +130,14 @@ class LoRAModule(torch.nn.Module):
             return value.to(org_forwarded.dtype)
         return value
 
+    def _add_scaled_delta(self, org_forwarded, delta, scale):
+        if isinstance(self.multiplier, (int, float)) and isinstance(scale, (int, float)):
+            return self._match_org_dtype(
+                torch.add(org_forwarded, delta, alpha=self.multiplier * scale),
+                org_forwarded,
+            )
+        return self._match_org_dtype(org_forwarded + delta * self.multiplier * scale, org_forwarded)
+
     def apply_to(self):
         self.org_forward = self.org_module.forward
         self.org_module.forward = self.forward
@@ -183,7 +191,7 @@ class LoRAModule(torch.nn.Module):
             lx = self.lora_up(lx)
 
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.
-            return self._match_org_dtype(org_forwarded + lx * self.multiplier * scale, org_forwarded)
+            return self._add_scaled_delta(org_forwarded, lx, scale)
         else:
             lxs = [lora_down(lora_input) for lora_down in self.lora_down]
 
@@ -209,7 +217,7 @@ class LoRAModule(torch.nn.Module):
             lxs = [lora_up(lx) for lora_up, lx in zip(self.lora_up, lxs)]
 
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.
-            return self._match_org_dtype(org_forwarded + torch.cat(lxs, dim=-1) * self.multiplier * scale, org_forwarded)
+            return self._add_scaled_delta(org_forwarded, torch.cat(lxs, dim=-1), scale)
 
 
 class LoRAInfModule(LoRAModule):
@@ -360,13 +368,13 @@ class LoRAInfModule(LoRAModule):
             lx = self.lora_up(lx)
             org_forwarded = self.org_forward(x)
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.
-            return self._match_org_dtype(org_forwarded + lx * self.multiplier * self.scale, org_forwarded)
+            return self._add_scaled_delta(org_forwarded, lx, self.scale)
         else:
             lxs = [lora_down(lora_input) for lora_down in self.lora_down]
             lxs = [lora_up(lx) for lora_up, lx in zip(self.lora_up, lxs)]
             org_forwarded = self.org_forward(x)
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.
-            return self._match_org_dtype(org_forwarded + torch.cat(lxs, dim=-1) * self.multiplier * self.scale, org_forwarded)
+            return self._add_scaled_delta(org_forwarded, torch.cat(lxs, dim=-1), self.scale)
 
     def forward(self, x):
         if not self.enabled:

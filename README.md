@@ -23,6 +23,7 @@ Krea2 Trainer 是從 [`kohya-ss/musubi-tuner`](https://github.com/kohya-ss/musub
 - **驗證範圍**：[RFT／FlowDPO 驗證](docs/post-training-verification.md)、[FlowCPO 驗證](docs/flow-cpo-verification.md)。
 - **計算優化**：[CPO／TQD 優化項目、相容性與數值驗證](docs/training-compute-optimizations.md)。
 - **新 LoRA／TQD 加速**：[throughput 模式、完整 RAW 模型短測與使用方法](docs/fresh-training-throughput.md)。
+- [GB10 原生 FP8 操作方式、效能與梯度對照](docs/gb10-native-fp8.md) · [移植後的 musubi-tuner 更新](docs/krea2-upstream-review.md)
 - **吞吐量測與第一輪改善**：[step cap、DPO 去重、profiler 與小型 GPU A/B](docs/training-throughput-round1.md)。
 
 ## 訓練模式
@@ -146,6 +147,7 @@ krea2-trainer/
       attention.py
       custom_offloading_utils.py
       fp8_optimization_utils.py
+      fp8_scaled_mm.py
       lr_schedulers.py
       scheduling_flow_match_discrete.py
 
@@ -420,7 +422,15 @@ accelerate launch --num_cpu_threads_per_process 1 \
 | --- | --- | --- |
 | `--tqd_kappa_base FLOAT` | `float`／`2.0` | TQD Beta 分布的基礎 concentration。只有 `--timestep_sampling tqd_krea2_shift` 會使用。必須大於 `0`；當 structure 與 detail 分數相同且設為 `2.0` 時，CDF sampling 為 uniform，會還原 Krea2 原生的 pre-shift logit-normal 分布。提高此值會讓 timestep 更集中，降低則會讓分布更分散。 |
 | `--tqd_kappa_max FLOAT` | `float`／`8.0` | structure/detail 差距最大時使用的 Beta concentration 上限；實際 concentration 會依 `abs(structure_score - detail_score)` 在 `tqd_kappa_base` 與此值之間線性插值。必須大於或等於 `--tqd_kappa_base`。提高此值會讓品質面向明顯失衡的樣本更集中在對應的高噪聲或低噪聲區域。 |
-| `--tqd_quality_weighting` | flag／預設關閉 | 依每筆樣本的 `max(structure_score, detail_score)` 調整 loss，再以目前 batch 的平均品質正規化成 mean-one。高品質樣本權重較高，低品質樣本較低；不會改變 batch 大小、epoch step 數或抽樣次數。此參數需要 dataset 提供 TQD 分數，但不強制使用 `tqd_krea2_shift`。若單一 process 的實際 batch size 為 `1`，正規化後權重固定為 `1`，因此不會產生加權效果。 |
+| `--tqd_max_skew FLOAT` | `float`／`0.5`（launcher 預設 `0.42`） | 控制 Beta 平均數 $\mu = 0.5 + \text{skew}\cdot(s - d)$ 偏離 `0.5` 的上限（範圍 `(0, 0.5]`）。設為 `0.42` 可避免極端失衡樣本（如 `1.0 / 0.0`）退化到幾乎純白噪音（$t \to 1$）或零噪音端點，同時保留等分樣本的原分布。 |
+| `--tqd_quality_weighting` | flag／預設關閉 | 啟用每筆樣本的 mean-one TQD 品質加權，不會改變 batch 大小、epoch step 數或抽樣次數。 |
+| `--tqd_quality_mode {max,mean,timestep}` | `str`／`max`（launcher 預設 `timestep`） | 品質計算模式：`max` 為 $\max(s, d)$；`mean` 為 $(s+d)/2$；`timestep` 為 $u\cdot s + (1-u)\cdot d$，與實際抽到的噪聲分位數 $u$ 動態耦合（高噪聲重結構、低噪聲重細節，避免失衡樣本抽偏時污染弱項）。 |
+| `--tqd_quality_norm {auto,global,batch}` | `str`／`auto` | `global` 與 `auto` 依資料集的重複次數和抽樣分布計算期望品質，目標平均權重為 1。**`batch_size=1` 也能加權**。`batch` 僅以單一 microbatch 平均正規化，單筆非零樣本的權重恆為 1。 |
+| `--tqd_quality_power FLOAT` | `float`／`1.0` | 品質分數指數 $\gamma > 0$（大於 `1.0` 會進一步拉開高品質與低品質樣本的權重差距）。 |
+| `--merge_dataset_buckets` | flag／預設關閉 | 合併多個 `[[datasets]]` 的長寬比 buckets（亦可在 `dataset.toml` 的 `[general]` 設定 `merge_buckets = true`），避免多子資料集在 `batch_size > 1` 時產生大量殘缺小 batch。 |
+| `--loss_type {mse,charbonnier,huber}` | `str`／`mse` | Flow-matching 速度場誤差函數；混合噪點或品質不均資料集可改用 `charbonnier`（pseudo-Huber）或 `huber`（搭配 `--loss_huber_delta`）降低離群值梯度衝擊。 |
+| `--gradient_checkpointing_interval INT` | `int`／`1` | 啟用 `--gradient_checkpointing` 後從第 0 層開始，每 N 層做一次 checkpoint。間隔越大，反向重算越少，保留的 activation 越多。H2D-only 串流區塊一律重算，避免權重緩衝區被覆寫。詳見 [GB10 實測](docs/gb10-native-fp8.md)。 |
+| `--gradient_checkpointing_cpu_offload` | flag／預設關閉 | 搭配 `--gradient_checkpointing`，將 checkpoint 保存的輸入暫存到 CPU。這會增加傳輸量，適合 GPU 記憶體不足的情況。 |
 
 參數限制與行為：
 
@@ -431,6 +441,8 @@ accelerate launch --num_cpu_threads_per_process 1 \
 - `structure_score == detail_score` 且 `--tqd_kappa_base 2` 時，會退化回 Krea2 原本的 pre-shift logit-normal sampling。
 - `--timestep_sampling tqd_krea2_shift` 不能和 `--num_timestep_buckets` 同時使用，因為後者會預先指定與樣本無關的 timestep。
 - 使用 `tqd_krea2_shift` 或 `--tqd_quality_weighting` 時，每個 training cache 都必須有有效的 structure/detail 分數；分數缺漏或超出 `[0, 1]` 會直接報錯。
+- `--preserve_distribution_shape` 搭配 timestep 上下限時，TQD 會保留每張圖已接受的抽樣及對應分位數。單張圖嘗試 1,000 次仍未落在範圍內會報錯，請放寬範圍或降低 `--tqd_max_skew`。
+- `timestep` 品質模式使用抽樣分位數。完整區間且 `power=1` 時以解析式計算期望。非線性權重或截斷的 Beta 分布使用數值積分，截斷邊界依各解析度的 Krea2 shift 換算。搭配其他 sampler 時使用該分布的噪聲分位數。
 
 ---
 
@@ -741,25 +753,23 @@ accelerate launch -m krea2_trainer.scripts.train_lora \
 
 ---
 
-## fp8 設定
+## FP8 設定
 
-Krea2 支援 dynamic scaled fp8，但不支援單獨 plain fp8。
+| 模式 | 本機 launcher | Python CLI | 凍結主幹的 Linear |
+| --- | --- | --- | --- |
+| BF16（預設） | 兩個 FP8 開關都關閉 | 不加 FP8 參數 | BF16 計算 |
+| FP8 儲存 | `ENABLE_FP8=1` | `--fp8_base --fp8_scaled` | 分塊量化，每次使用前解量化 |
+| 原生 FP8 | `ENABLE_FP8_SCALED_MM=1` | `--fp8_scaled_mm` | 224 個投影的前向與輸入梯度使用 E4M3 `torch._scaled_mm` |
 
-正確用法：
+`--fp8_base` 會自動啟用 `--fp8_scaled`。`--fp8_scaled_mm` 會一併啟用兩者。原生模式保留 LoRA 原本的輸入和可訓練參數精度，會改變主幹的數值與回傳梯度。建議先以獨立輸出名稱做短測。
+
+以下範例會啟動正式 TQD 訓練，請先確認資料集與快取已就緒。只想測速請用[隔離的合成快取 benchmark](docs/gb10-native-fp8.md)。
 
 ```bash
---fp8_base --fp8_scaled
+TRAIN_PERFORMANCE=throughput ENABLE_FP8_SCALED_MM=1 \
+GRADIENT_CHECKPOINTING_INTERVAL=2 OUTPUT_NAME=krea2_tqd_fp8_trial \
+./run_training_tqd.sh
 ```
-
-錯誤用法：
-
-```bash
---fp8_base
-```
-
-如果只設定 `--fp8_base`，trainer 會丟出錯誤。
-
-原因是 Krea2 plain fp8 會把包含 norm 在內的部分轉成 fp8，容易導致模型壞掉。這個 standalone trainer 保留了 upstream 的保護條件。
 
 ---
 
@@ -1010,7 +1020,7 @@ accelerate launch -m krea2_trainer.scripts.train_lora \
 
 - RAW DiT training + optional Turbo sampling。
 - `--turbo_dit` 與 `--blocks_to_swap` 互斥。
-- `--fp8_base` 必須搭配 `--fp8_scaled`。
+- Krea2 的 FP8 模式都使用縮放因子，norm、modulation、文字融合與輸出層不量化為 FP8。
 - Qwen3-VL selected-layer text cache。
 - Qwen-Image VAE latent cache。
 - Krea2 LoRA 預設 target 全部 DiT `Linear` layers。
@@ -1035,13 +1045,9 @@ pip install adv_optm
 adv_optm.optim
 ```
 
-### `--fp8_base` 報錯
+### `--fp8_scaled_mm` 啟動失敗
 
-Krea2 不允許只開 plain fp8。請改用：
-
-```bash
---fp8_base --fp8_scaled
-```
+程式會先測試目前 CUDA 與 PyTorch 能否執行兩個矩陣方向的 FP8 GEMM。測試失敗會明確報錯。可移除 `--fp8_scaled_mm` 並使用 `--fp8_base --fp8_scaled`，或將兩個環境開關都設為 `0` 回到 BF16。請勿將 `--base_weights` 與原生模式一起使用，量化後合併權重會破壞縮放關係。
 
 ### `--turbo_dit` 與 `--blocks_to_swap` 衝突
 

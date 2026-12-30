@@ -63,7 +63,7 @@ def legacy_forward(model, img, context, t, pos, mask):
     return model.last(combined, t)[:, :imglen]
 
 
-def tiny_model(dtype=torch.float32, device="cpu", *, cpo=False):
+def tiny_model(dtype=torch.float32, device="cpu", *, cpo=False, layers=2):
     torch.manual_seed(76)
     config = SingleMMDiTConfig(
         features=32,
@@ -72,7 +72,7 @@ def tiny_model(dtype=torch.float32, device="cpu", *, cpo=False):
         heads=2,
         kvheads=1,
         multiplier=1,
-        layers=2,
+        layers=layers,
         patch=2,
         channels=2,
         txtlayers=2,
@@ -127,6 +127,32 @@ def legacy_tqd_sample(structure, detail):
 
 
 class ModelOptimizationTests(unittest.TestCase):
+    def test_qwen_suffix_positions_ignore_right_padding(self):
+        from transformers import BatchEncoding
+        from krea2_trainer.krea2.krea2_encoder import Qwen3VLConditioner
+
+        def encode(ids):
+            tokens = torch.tensor(ids)
+            return BatchEncoding({"input_ids": tokens, "attention_mask": tokens.ne(0)})
+
+        class PositionEncoder(torch.nn.Module):
+            device = torch.device("cpu")
+
+            def forward(self, input_ids, attention_mask, output_hidden_states, position_ids=None):
+                if position_ids is None:
+                    position_ids = torch.arange(input_ids.shape[1]).expand_as(input_ids)
+                return SimpleNamespace(hidden_states=(position_ids[..., None],))
+
+        conditioner = Qwen3VLConditioner(
+            PositionEncoder(),
+            lambda *a, **kw: encode([[1, 2, 0, 0], [1, 2, 3, 4]]),
+            lambda **kw: encode([[8, 9], [8, 9]]),
+            select_layers=(0,),
+        )
+        conditioner.prompt_template_encode_start_idx = 1
+        hidden, mask = conditioner(["short", "long"])
+        self.assertEqual(hidden[..., 0, 0][mask].tolist(), [1, 2, 3, 1, 2, 3, 4, 5])
+
     def compare_model(self, *, cpo, dtype, lengths, device="cpu", steps=1):
         model, policy, ema = tiny_model(dtype, device, cpo=cpo)
         img, context, times, pos, mask = inputs(device, lengths, paired=cpo)
@@ -281,8 +307,95 @@ class ModelOptimizationTests(unittest.TestCase):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
 
+    def test_rope_cache_is_decoupled_from_variable_caption_lengths(self):
+        model, _, _ = tiny_model()
+        keys = set(model.state_dict())
+        with patch.object(model.posemb, "forward", wraps=model.posemb.forward) as posemb:
+            for txt_len in range(1, 20):
+                meta = model.prepare_training_metadata(2, 3, (txt_len,), "cpu", pad_to_multiple=1)
+                self.assertEqual(meta.freqs.shape[1], 6)
+            self.assertEqual(posemb.call_count, 1)
+        model.float()
+        self.assertFalse(model._rope_cache)
+        self.assertEqual(set(model.state_dict()), keys)
+
+    def test_compiled_text_bucketing_and_auto_varlen_split_preserve_numerics(self):
+        model, policy, _ = tiny_model()
+        img, context, times, pos, mask = inputs(lengths=(3, 5))
+        trainer = Krea2NetworkTrainer()
+        accelerator = SimpleNamespace(device=torch.device("cpu"), unwrap_model=lambda m: m, autocast=nullcontext)
+        batch = {"latents": torch.zeros(2, 2, 1, 4, 6), "krea2_vl_embed": [context[0, :3], context[1, :5]]}
+        prepared_inputs, _, _, _, _ = trainer._prepare_dit_inputs(
+            SimpleNamespace(network_dropout=None, network_args=None, compile=True),
+            accelerator,
+            model,
+            batch,
+            torch.zeros_like(batch["latents"]),
+            torch.zeros_like(batch["latents"]),
+            times * 1000,
+            torch.float32,
+        )
+        self.assertEqual(prepared_inputs["context"].shape[1], 32)
+        meta = prepared_inputs["training_metadata"]
+        self.assertTrue(meta.text.split_attn)
+        self.assertTrue(meta.combined.split_attn)
+        with ScalarReads() as reads:
+            actual = model(img, prepared_inputs["context"], times, None, training_metadata=meta)
+            grads = torch.autograd.grad(actual.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(reads.count, 0)
+        expected = legacy_forward(model, img.clone().requires_grad_(), context.clone().requires_grad_(), times, pos, mask)
+        expected_grads = torch.autograd.grad(expected.square().mean(), tuple(policy.parameters()))
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        for a, b in zip(grads, expected_grads):
+            torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
+
+    def test_selective_gradient_checkpointing_interval_halves_checkpoints_with_exact_grads(self):
+        model, policy, _ = tiny_model()
+        img, context, times, _, _ = inputs(lengths=(3, 5))
+        meta = model.prepare_training_metadata(2, 3, (3, 5), "cpu", pad_to_multiple=1)
+
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                model.enable_gradient_checkpointing(interval=bad)
+
+        model.enable_gradient_checkpointing(interval=1)
+        with patch("torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as ckpt1:
+            out1 = model(img, context, times, None, training_metadata=meta)
+            grads1 = torch.autograd.grad(out1.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(ckpt1.call_count, 2)
+
+        model.enable_gradient_checkpointing(interval=2)
+        with patch("torch.utils.checkpoint.checkpoint", wraps=torch.utils.checkpoint.checkpoint) as ckpt2:
+            out2 = model(img, context, times, None, training_metadata=meta)
+            grads2 = torch.autograd.grad(out2.square().mean(), tuple(policy.parameters()))
+        self.assertEqual(ckpt2.call_count, 1)
+
+        torch.testing.assert_close(out2, out1, rtol=0, atol=0)
+        for g1, g2 in zip(grads1, grads2):
+            torch.testing.assert_close(g2, g1, rtol=0, atol=0)
+
 
 class TQDOptimizationTests(unittest.TestCase):
+    def test_global_timestep_weights_do_not_read_back_validated_scores(self):
+        from tests.test_post_training import TinyDiT, arguments, toy_accelerator
+
+        trainer = Krea2NetworkTrainer()
+        trainer._tqd_global_quality_normalizer = .5
+        model, args = TinyDiT(), arguments()
+        args.timestep_sampling = "tqd_krea2_shift"
+        args.tqd_quality_weighting = True
+        args.tqd_quality_mode = "timestep"
+        args.tqd_quality_norm = "global"
+        accelerator = toy_accelerator()
+        accelerator.trackers = ()
+        z = torch.zeros(1, 2, 1, 2, 2)
+        batch = dict(latents=z, timesteps=None, krea2_vl_embed=[torch.ones(3, 2, 4)],
+                     tqd_structure_score=torch.tensor([.8]), tqd_detail_score=torch.tensor([.2]),
+                     tqd_score_values=((.8, .2),))
+        with ScalarReads() as reads:
+            trainer.process_batch(args, accelerator, model, None, batch, z, z + 1, None, torch.bfloat16, torch.float32, None, 0)
+        self.assertEqual(reads.count, 0)
+
     def test_trainer_identity_weights_and_optional_metrics(self):
         from tests.test_post_training import TinyDiT, arguments, toy_accelerator
 
@@ -369,6 +482,7 @@ class TQDOptimizationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cache.get(values, "cpu", 2, 8)
         self.assertIsNone(cache.get(((0.0, 0.0),), "cpu", 2, 8).weights)
+        self.assertIsNone(cache.get(((1e-60, 0.0),), "cpu", 2, 8).weights)
         for values in (((0.9, 0.2),), ((0.1, 0.05),)):
             torch.testing.assert_close(cache.get(values, "cpu", 2, 8).weights, torch.ones(1), rtol=0, atol=0)
 
@@ -470,6 +584,56 @@ class CacheAndEMATests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RUN_GPU_OPTIMIZATION_TESTS") == "1", "Opt-in small CUDA verification")
 class GPUOptimizationTests(unittest.TestCase):
+    def test_cpu_offload_saves_only_checkpoint_inputs_and_preserves_gradients(self):
+        model, policy, _ = tiny_model(torch.bfloat16, "cuda", layers=4)
+        img, context, times, _, _ = inputs("cuda", lengths=(3,))
+        meta = model.prepare_training_metadata(2, 3, (3,), "cuda", pad_to_multiple=1)
+
+        class OffloadedActivations(TorchDispatchMode):
+            def __init__(self):
+                self.shapes = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.copy_.default and args[0].is_cpu and args[1].is_cuda:
+                    self.shapes.append(tuple(args[0].shape))
+                return func(*args, **(kwargs or {}))
+
+        def run(offload):
+            model.enable_gradient_checkpointing(cpu_offload=offload, interval=2)
+            policy.zero_grad(set_to_none=True)
+            with OffloadedActivations() as copies, torch.autocast("cuda", dtype=torch.bfloat16):
+                pred = model(img, context, times, None, training_metadata=meta)
+            pred.float().square().mean().backward()
+            return copies.shapes, torch.cat([p.grad.flatten() for p in policy.parameters()])
+
+        shapes, reference = run(False)
+        self.assertFalse(shapes)
+        shapes, grads = run(True)
+        self.assertEqual(shapes.count((1, 9, 32)), 2)
+        torch.testing.assert_close(grads, reference, atol=0, rtol=0)
+
+    def test_selective_checkpointing_preserves_gradients_with_reused_h2d_slots(self):
+        from krea2_trainer.modules.custom_offloading_utils import BlockSwapConfig
+
+        device = torch.device("cuda")
+        model, policy, _ = tiny_model(torch.bfloat16, device, layers=8)
+        img, context, times, _, _ = inputs(device, lengths=(3,))
+        meta = model.prepare_training_metadata(2, 3, (3,), device, pad_to_multiple=1)
+
+        def gradients():
+            policy.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                pred = model(img, context, times, None, training_metadata=meta)
+            pred.float().square().mean().backward()
+            return torch.cat([p.grad.flatten() for p in policy.parameters()])
+
+        reference = gradients()
+        model.enable_gradient_checkpointing(interval=2)
+        # Streaming indices 1, 3, 5, 7 all miss the regular checkpoint interval.
+        model.enable_block_swap(4, BlockSwapConfig(device, True, use_pinned_memory=True, h2d_only=True))
+        model.prepare_block_swap_before_forward()
+        torch.testing.assert_close(gradients(), reference)
+
     def test_bf16_cpo_and_tqd_through_three_updates(self):
         self.assertTrue(torch.cuda.is_available())
         checks = ModelOptimizationTests()
