@@ -420,7 +420,14 @@ accelerate launch --num_cpu_threads_per_process 1 \
 | --- | --- | --- |
 | `--tqd_kappa_base FLOAT` | `float`／`2.0` | TQD Beta 分布的基礎 concentration。只有 `--timestep_sampling tqd_krea2_shift` 會使用。必須大於 `0`；當 structure 與 detail 分數相同且設為 `2.0` 時，CDF sampling 為 uniform，會還原 Krea2 原生的 pre-shift logit-normal 分布。提高此值會讓 timestep 更集中，降低則會讓分布更分散。 |
 | `--tqd_kappa_max FLOAT` | `float`／`8.0` | structure/detail 差距最大時使用的 Beta concentration 上限；實際 concentration 會依 `abs(structure_score - detail_score)` 在 `tqd_kappa_base` 與此值之間線性插值。必須大於或等於 `--tqd_kappa_base`。提高此值會讓品質面向明顯失衡的樣本更集中在對應的高噪聲或低噪聲區域。 |
-| `--tqd_quality_weighting` | flag／預設關閉 | 依每筆樣本的 `max(structure_score, detail_score)` 調整 loss，再以目前 batch 的平均品質正規化成 mean-one。高品質樣本權重較高，低品質樣本較低；不會改變 batch 大小、epoch step 數或抽樣次數。此參數需要 dataset 提供 TQD 分數，但不強制使用 `tqd_krea2_shift`。若單一 process 的實際 batch size 為 `1`，正規化後權重固定為 `1`，因此不會產生加權效果。 |
+| `--tqd_max_skew FLOAT` | `float`／`0.5`（launcher 預設 `0.42`） | 控制 Beta 平均數 $\mu = 0.5 + \text{skew}\cdot(s - d)$ 偏離 `0.5` 的上限（範圍 `(0, 0.5]`）。設為 `0.42` 可避免極端失衡樣本（如 `1.0 / 0.0`）退化到幾乎純白噪音（$t \to 1$）或零噪音端點，同時保留等分樣本的原分布。 |
+| `--tqd_quality_weighting` | flag／預設關閉 | 啟用每筆樣本的 mean-one TQD 品質加權，不會改變 batch 大小、epoch step 數或抽樣次數。 |
+| `--tqd_quality_mode {max,mean,timestep}` | `str`／`max`（launcher 預設 `timestep`） | 品質計算模式：`max` 為 $\max(s, d)$；`mean` 為 $(s+d)/2$；`timestep` 為 $u\cdot s + (1-u)\cdot d$，與實際抽到的噪聲分位數 $u$ 動態耦合（高噪聲重結構、低噪聲重細節，避免失衡樣本抽偏時污染弱項）。 |
+| `--tqd_quality_norm {auto,global,batch}` | `str`／`auto` | 品質權重正規化基準：`global`（以及具備資料集分數時的 `auto`）以整個資料集加權期望值正規化（期望權重恆為 `1.0`，**即使 `batch_size=1` 也能有效加權**）；`batch` 則僅以單一 microbatch 平均正規化。 |
+| `--tqd_quality_power FLOAT` | `float`／`1.0` | 品質分數指數 $\gamma > 0$（大於 `1.0` 會進一步拉開高品質與低品質樣本的權重差距）。 |
+| `--merge_dataset_buckets` | flag／預設關閉 | 合併多個 `[[datasets]]` 的長寬比 buckets（亦可在 `dataset.toml` 的 `[general]` 設定 `merge_buckets = true`），避免多子資料集在 `batch_size > 1` 時產生大量殘缺小 batch。 |
+| `--loss_type {mse,charbonnier,huber}` | `str`／`mse` | Flow-matching 速度場誤差函數；混合噪點或品質不均資料集可改用 `charbonnier`（pseudo-Huber）或 `huber`（搭配 `--loss_huber_delta`）降低離群值梯度衝擊。 |
+| `--gradient_checkpointing_interval INT` | `int`／`1` | 啟用 `--gradient_checkpointing` 時每 N 個 DiT block 做一次 checkpoint（設為 `2` 只重算一半區塊，以少量額外 VRAM 換取約 15%～20% 步速提升）。 |
 
 參數限制與行為：
 

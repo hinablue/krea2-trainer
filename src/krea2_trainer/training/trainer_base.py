@@ -61,9 +61,13 @@ from krea2_trainer.training.accelerator_setup import (
 from krea2_trainer.training.sampling_prompts import should_sample_images
 from krea2_trainer.training.profiling import create_step_profiler
 from krea2_trainer.training.timesteps import (
+    TQD_QUALITY_MODES,
+    TQD_QUALITY_NORMS,
     compute_density_for_timestep_sampling,
+    compute_global_tqd_quality_normalizer,
     compute_ideogram4_shift_timestep,
     compute_loss_weighting_for_sd3,
+    compute_tqd_sample_weights,
     get_sigmas,
     normalized_tqd_quality_weights,
     sample_structure_detail_tqd,
@@ -187,6 +191,7 @@ class NetworkTrainer:
         self.vae_frame_stride = 4  # all architectures require frames to be divisible by 4, except Qwen-Image-Layered
         self.default_discrete_flow_shift = 14.5  # default value for discrete flow shift for all models TODO may be None is better
         self._tqd_score_cache = TQDScoreCache()
+        self._tqd_global_quality_normalizer: Optional[float] = None
         self._step_profiler = None
 
     def profile_phase(self, name):
@@ -597,8 +602,10 @@ class NetworkTrainer:
         tqd_structure_scores: Optional[torch.Tensor] = None,
         tqd_detail_scores: Optional[torch.Tensor] = None,
         tqd_prepared=None,
+        return_tqd_cdf: bool = False,
     ):
         batch_size = noise.shape[0]
+        sampled_tqd_cdf: Optional[torch.Tensor] = None
 
         if timesteps is not None:
             timesteps = torch.tensor(timesteps, device=device)
@@ -683,13 +690,16 @@ class NetworkTrainer:
                     if org_timesteps is not None:
                         raise ValueError("tqd_krea2_shift is incompatible with num_timestep_buckets")
 
-                    t = sample_structure_detail_tqd(
+                    nonlocal sampled_tqd_cdf
+                    t, sampled_tqd_cdf = sample_structure_detail_tqd(
                         tqd_structure_scores.to(device=device),
                         tqd_detail_scores.to(device=device),
                         kappa_base=args.tqd_kappa_base,
                         kappa_max=args.tqd_kappa_max,
                         sigmoid_scale=args.sigmoid_scale,
+                        max_skew=getattr(args, "tqd_max_skew", 0.5),
                         prepared=tqd_prepared,
+                        return_cdf=True,
                     )
                     h, w = latents.shape[-2:]
                     mu = train_utils.get_lin_function(x1=256, y1=0.5, x2=6400, y2=1.15)((h // 2) * (w // 2))
@@ -795,14 +805,17 @@ class NetworkTrainer:
             else:
                 max_loops = 1000
                 available_t = []
+                available_cdf = []
                 for i in range(max_loops):
                     t = None
                     if self.num_timestep_buckets is not None:
                         t = torch.tensor([self.get_bucketed_timestep() for _ in range(batch_size)], device=device)
                     t = compute_sampling_timesteps(t)
-                    for t_i in t:
+                    for idx_t, t_i in enumerate(t):
                         if t_min <= t_i <= t_max:
                             available_t.append(t_i)
+                            if sampled_tqd_cdf is not None:
+                                available_cdf.append(sampled_tqd_cdf[idx_t])
                         if len(available_t) == batch_size:
                             break
                     if len(available_t) == batch_size:
@@ -811,9 +824,11 @@ class NetworkTrainer:
                     logger.warning(
                         f"Could not sample {batch_size} valid timesteps in {max_loops} loops / {max_loops}ループで{batch_size}個の有効なタイムステップをサンプリングできませんでした"
                     )
-                    available_t = compute_sampling_timesteps(timesteps)
+                    t = compute_sampling_timesteps(timesteps)
                 else:
                     t = torch.stack(available_t, dim=0)  # [batch_size, ]
+                    if available_cdf:
+                        sampled_tqd_cdf = torch.stack(available_cdf, dim=0)
 
             timesteps = t * 1000.0
             t = t.view(-1, 1, 1, 1, 1) if latents.ndim == 5 else t.view(-1, 1, 1, 1)
@@ -842,6 +857,8 @@ class NetworkTrainer:
             noisy_model_input = sigmas * noise + (1.0 - sigmas) * latents
 
         # print(f"actual timesteps: {timesteps}")
+        if return_tqd_cdf:
+            return noisy_model_input, timesteps, sampled_tqd_cdf
         return noisy_model_input, timesteps
 
     def show_timesteps(self, args: argparse.Namespace):
@@ -1261,14 +1278,19 @@ class NetworkTrainer:
 
         ``latents`` is already scale-shifted; ``noise`` is already sampled.
         """
+        tqd_max_skew = getattr(args, "tqd_max_skew", 0.5)
         tqd_prepared = None
         if args.timestep_sampling == "tqd_krea2_shift" and "tqd_score_values" in batch:
             if len(batch["tqd_score_values"]) != latents.shape[0]:
                 raise ValueError("TQD score metadata must match the training batch")
             tqd_prepared = self._tqd_score_cache.get(
-                batch["tqd_score_values"], accelerator.device, args.tqd_kappa_base, args.tqd_kappa_max
+                batch["tqd_score_values"],
+                accelerator.device,
+                args.tqd_kappa_base,
+                args.tqd_kappa_max,
+                max_skew=tqd_max_skew,
             )
-        noisy_model_input, timesteps = self.get_noisy_model_input_and_timesteps(
+        noisy_model_input, timesteps, sampled_tqd_cdf = self.get_noisy_model_input_and_timesteps(
             args,
             noise,
             latents,
@@ -1279,6 +1301,7 @@ class NetworkTrainer:
             tqd_structure_scores=batch.get("tqd_structure_score"),
             tqd_detail_scores=batch.get("tqd_detail_score"),
             tqd_prepared=tqd_prepared,
+            return_tqd_cdf=True,
         )
 
         output = self.call_dit(args, accelerator, transformer, latents, batch, noise, noisy_model_input, timesteps, network_dtype)
@@ -1286,17 +1309,37 @@ class NetworkTrainer:
         if args.tqd_quality_weighting:
             if "tqd_structure_score" not in batch or "tqd_detail_score" not in batch:
                 raise ValueError("tqd_quality_weighting requires TQD structure/detail scores in every training batch")
-            if tqd_prepared is not None:
+            quality_mode = getattr(args, "tqd_quality_mode", "max")
+            quality_norm = getattr(args, "tqd_quality_norm", "auto")
+            quality_power = getattr(args, "tqd_quality_power", 1.0)
+            if quality_norm == "global" and self._tqd_global_quality_normalizer is None:
+                raise ValueError("tqd_quality_norm='global' requires dataset-wide TQD score statistics")
+            global_normalizer = self._tqd_global_quality_normalizer if quality_norm in ("auto", "global") else None
+
+            if global_normalizer is None and quality_mode == "max" and quality_power == 1.0 and tqd_prepared is not None:
                 if tqd_prepared.weights is None:
                     raise ValueError("TQD quality weights require at least one non-zero structure or detail score per batch")
                 sample_weights = tqd_prepared.weights
             else:
-                sample_weights = normalized_tqd_quality_weights(
+                cdf_for_weights = None
+                if quality_mode == "timestep":
+                    if sampled_tqd_cdf is not None:
+                        cdf_for_weights = sampled_tqd_cdf
+                    else:
+                        cdf_for_weights = ((torch.as_tensor(timesteps, device=accelerator.device, dtype=torch.float32) - 1.0) / 1000.0).clamp(
+                            0.0, 1.0
+                        )
+                sample_weights = compute_tqd_sample_weights(
                     batch["tqd_structure_score"].to(device=accelerator.device),
                     batch["tqd_detail_score"].to(device=accelerator.device),
+                    quality_mode=quality_mode,
+                    quality_power=quality_power,
+                    cdf_samples=cdf_for_weights,
+                    global_normalizer=global_normalizer,
                 )
-            if sample_weights.numel() == 1:
-                # Already validated above: q / mean(q) is exactly one for B=1.
+            if global_normalizer is None and sample_weights.numel() == 1:
+                # Batch-normalized B=1 weight is identically 1.0 after zero-check.
+                # Global-normalized B=1 weights differ from 1.0 and MUST be kept!
                 sample_weights = None
         loss, loss_metrics = self.compute_loss(
             args, output, timesteps, noise_scheduler, dit_dtype, network_dtype, global_step, sample_weights=sample_weights
@@ -1306,8 +1349,14 @@ class NetworkTrainer:
             detail = batch["tqd_detail_score"].to(device=accelerator.device, dtype=torch.float32)
             sampled_t = torch.as_tensor(timesteps, device=accelerator.device, dtype=torch.float32)
             sampled_t = (sampled_t - 1.0) / 1000.0
-            names = ("tqd/structure_mean", "tqd/detail_mean", "tqd/timestep_mean", "tqd/timestep_std")
-            values = torch.stack((structure.mean(), detail.mean(), sampled_t.mean(), sampled_t.std(unbiased=False)))
+            if sample_weights is not None:
+                names = ("tqd/structure_mean", "tqd/detail_mean", "tqd/timestep_mean", "tqd/timestep_std", "tqd/weight_mean")
+                values = torch.stack(
+                    (structure.mean(), detail.mean(), sampled_t.mean(), sampled_t.std(unbiased=False), sample_weights.float().mean())
+                )
+            else:
+                names = ("tqd/structure_mean", "tqd/detail_mean", "tqd/timestep_mean", "tqd/timestep_std")
+                values = torch.stack((structure.mean(), detail.mean(), sampled_t.mean(), sampled_t.std(unbiased=False)))
             loss_metrics.update(zip(names, values.detach().cpu().tolist()))
         return loss, loss_metrics
 
@@ -1339,9 +1388,23 @@ class NetworkTrainer:
         """
         weighting = compute_loss_weighting_for_sd3(args.weighting_scheme, noise_scheduler, timesteps, timesteps.device, dit_dtype)
         prediction = output.pred.to(network_dtype)
-        if weighting is None and sample_weights is None:
-            return torch.nn.functional.mse_loss(prediction, output.target, reduction="mean"), {}
-        loss = torch.nn.functional.mse_loss(prediction, output.target, reduction="none")
+        loss_type = getattr(args, "loss_type", "mse")
+        huber_delta = float(getattr(args, "loss_huber_delta", 0.1))
+        if loss_type == "mse":
+            if weighting is None and sample_weights is None:
+                return torch.nn.functional.mse_loss(prediction, output.target, reduction="mean"), {}
+            loss = torch.nn.functional.mse_loss(prediction, output.target, reduction="none")
+        elif loss_type == "charbonnier":
+            diff = prediction - output.target
+            loss = torch.sqrt(diff * diff + huber_delta * huber_delta) - huber_delta
+            if weighting is None and sample_weights is None:
+                return loss.mean(), {}
+        elif loss_type == "huber":
+            if weighting is None and sample_weights is None:
+                return torch.nn.functional.huber_loss(prediction, output.target, reduction="mean", delta=huber_delta), {}
+            loss = torch.nn.functional.huber_loss(prediction, output.target, reduction="none", delta=huber_delta)
+        else:
+            raise ValueError(f"Unsupported loss_type: {loss_type!r}")
         # Current SD3 weights are constant within an image. Keep a fallback for
         # extensions that supply spatial weights instead of per-image scalars.
         per_image = weighting is None or (
@@ -1577,6 +1640,21 @@ class NetworkTrainer:
             opt_val = getattr(args, opt_name, 1)
             if isinstance(opt_val, bool) or not isinstance(opt_val, int) or opt_val < 1:
                 raise ValueError(f"--{opt_name} must be a positive integer")
+        tqd_skew = getattr(args, "tqd_max_skew", 0.5)
+        if isinstance(tqd_skew, bool) or not isinstance(tqd_skew, (int, float)) or not math.isfinite(tqd_skew) or not (0.0 < tqd_skew <= 0.5):
+            raise ValueError("--tqd_max_skew must be finite and within (0, 0.5]")
+        tqd_power = getattr(args, "tqd_quality_power", 1.0)
+        if isinstance(tqd_power, bool) or not isinstance(tqd_power, (int, float)) or not math.isfinite(tqd_power) or tqd_power <= 0.0:
+            raise ValueError("--tqd_quality_power must be finite and positive")
+        if getattr(args, "tqd_quality_mode", "max") not in TQD_QUALITY_MODES:
+            raise ValueError(f"--tqd_quality_mode must be one of {TQD_QUALITY_MODES}")
+        if getattr(args, "tqd_quality_norm", "auto") not in TQD_QUALITY_NORMS:
+            raise ValueError(f"--tqd_quality_norm must be one of {TQD_QUALITY_NORMS}")
+        loss_delta = getattr(args, "loss_huber_delta", 0.1)
+        if isinstance(loss_delta, bool) or not isinstance(loss_delta, (int, float)) or not math.isfinite(loss_delta) or loss_delta <= 0.0:
+            raise ValueError("--loss_huber_delta must be finite and positive")
+        if getattr(args, "loss_type", "mse") not in ("mse", "charbonnier", "huber"):
+            raise ValueError("--loss_type must be mse, charbonnier or huber")
 
         if torch.cuda.is_available():
             if args.cuda_allow_tf32:
@@ -1648,6 +1726,30 @@ class NetworkTrainer:
                 "No training items found in the dataset. Please ensure that the latent/Text Encoder cache has been created beforehand."
                 " / データセットに学習データがありません。latent/Text Encoderキャッシュを事前に作成したか確認してください"
             )
+
+        self._tqd_global_quality_normalizer = None
+        if getattr(args, "tqd_quality_weighting", False) and getattr(args, "tqd_quality_norm", "auto") != "batch":
+            score_pairs = train_dataset_group.get_tqd_score_pairs() if hasattr(train_dataset_group, "get_tqd_score_pairs") else None
+            if score_pairs is None:
+                if getattr(args, "tqd_quality_norm", "auto") == "global":
+                    raise ValueError("--tqd_quality_norm global requires valid TQD scores on every training item")
+            else:
+                self._tqd_global_quality_normalizer = compute_global_tqd_quality_normalizer(
+                    score_pairs,
+                    quality_mode=getattr(args, "tqd_quality_mode", "max"),
+                    quality_power=getattr(args, "tqd_quality_power", 1.0),
+                    kappa_base=args.tqd_kappa_base,
+                    kappa_max=args.tqd_kappa_max,
+                    max_skew=getattr(args, "tqd_max_skew", 0.5),
+                    use_tqd_distribution=(args.timestep_sampling == "tqd_krea2_shift"),
+                )
+                logger.info(
+                    "Computed global TQD quality normalizer %.6f across %d items (mode=%s, power=%s)",
+                    self._tqd_global_quality_normalizer,
+                    len(score_pairs),
+                    getattr(args, "tqd_quality_mode", "max"),
+                    getattr(args, "tqd_quality_power", 1.0),
+                )
 
         ds_for_collator = train_dataset_group if args.max_data_loader_n_workers == 0 else None
         collator = collator_class(current_epoch, ds_for_collator)
@@ -2070,7 +2172,20 @@ class NetworkTrainer:
             "ss_timestep_sampling": args.timestep_sampling,
             "ss_sigmoid_scale": args.sigmoid_scale,
             "ss_discrete_flow_shift": args.discrete_flow_shift,
+            "ss_loss_type": getattr(args, "loss_type", "mse"),
         }
+        if args.timestep_sampling == "tqd_krea2_shift" or getattr(args, "tqd_quality_weighting", False):
+            metadata.update(
+                {
+                    "ss_tqd_kappa_base": args.tqd_kappa_base,
+                    "ss_tqd_kappa_max": args.tqd_kappa_max,
+                    "ss_tqd_max_skew": getattr(args, "tqd_max_skew", 0.5),
+                    "ss_tqd_quality_weighting": bool(getattr(args, "tqd_quality_weighting", False)),
+                    "ss_tqd_quality_mode": getattr(args, "tqd_quality_mode", "max"),
+                    "ss_tqd_quality_norm": getattr(args, "tqd_quality_norm", "auto"),
+                    "ss_tqd_quality_power": getattr(args, "tqd_quality_power", 1.0),
+                }
+            )
         metadata.update(self.extra_metadata(args))
 
         datasets_metadata = []

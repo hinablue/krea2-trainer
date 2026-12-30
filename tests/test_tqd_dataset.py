@@ -6,9 +6,10 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
+from multiprocessing import Value
 from krea2_trainer.dataset.bucket import BucketBatchManager
 from krea2_trainer.dataset.config_utils import ConfigSanitizer
-from krea2_trainer.dataset.image_video_dataset import BaseDataset, ItemInfo
+from krea2_trainer.dataset.image_video_dataset import BaseDataset, DatasetGroup, ItemInfo
 
 
 class TQDScoreManifestTests(unittest.TestCase):
@@ -214,6 +215,42 @@ class TQDBatchPropagationTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "every item in a batch"):
                 manager[0]
+
+    def test_dataset_group_merge_buckets_combines_fragmented_subdatasets_and_extracts_tqd_pairs(self):
+        class _MiniSubDataset(torch.utils.data.Dataset):
+            def __init__(self, items, batch_size):
+                self.batch_size = batch_size
+                self.batch_manager = BucketBatchManager({(1024, 1024): items}, batch_size=batch_size)
+                self.num_train_items = len(items)
+
+            def __len__(self):
+                return len(self.batch_manager)
+
+            def __getitem__(self, idx):
+                return self.batch_manager[idx]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            subs = [
+                _MiniSubDataset(
+                    [
+                        self.make_item(directory, f"ds{d}_a", 0.9 - 0.2 * d, 0.4 + 0.1 * d),
+                        self.make_item(directory, f"ds{d}_b", 0.8 - 0.2 * d, 0.5 + 0.1 * d),
+                    ],
+                    batch_size=4,
+                )
+                for d in range(3)
+            ]
+            unmerged = DatasetGroup(subs, merge_buckets=False)
+            self.assertEqual(len(unmerged), 3)  # three fragmented size-2 batches
+
+            epoch = Value("i", 1)
+            merged = DatasetGroup(subs, merge_buckets=True, seed=42, shared_epoch=epoch)
+            self.assertEqual(len(merged), 2)  # 6 items at batch_size=4 -> 1 full batch of 4 + 1 batch of 2
+            sizes = sorted(merged[i]["latents"].shape[0] for i in range(len(merged)))
+            self.assertEqual(sizes, [2, 4])
+            pairs = merged.get_tqd_score_pairs()
+            self.assertEqual(len(pairs), 6)
 
 
 if __name__ == "__main__":

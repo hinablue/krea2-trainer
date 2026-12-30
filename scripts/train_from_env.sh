@@ -51,6 +51,8 @@ COMPILE_DYNAMIC="${COMPILE_DYNAMIC:-auto}"
 COMPILE_CACHE_SIZE_LIMIT="${COMPILE_CACHE_SIZE_LIMIT:-32}"
 GRADIENT_CHECKPOINTING_INTERVAL="${GRADIENT_CHECKPOINTING_INTERVAL:-1}"
 LOG_LOSS_EVERY_N_STEPS="${LOG_LOSS_EVERY_N_STEPS:-1}"
+MERGE_DATASET_BUCKETS="${MERGE_DATASET_BUCKETS:-0}"
+LOSS_TYPE="${LOSS_TYPE:-mse}"
 REFRESH_TEXT_CACHE_EVERY_EPOCH="${REFRESH_TEXT_CACHE_EVERY_EPOCH:-0}"
 CACHE_TE_CAPTION_DROPOUT_RATE="${CACHE_TE_CAPTION_DROPOUT_RATE:-0.0}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
@@ -144,7 +146,17 @@ TRAIN_ARGS=(
   --persistent_data_loader_workers --cuda_allow_tf32 --cuda_cudnn_benchmark
 )
 if [[ "${TRAIN_MODE}" == tqd ]]; then
-  TRAIN_ARGS+=(--timestep_sampling tqd_krea2_shift --tqd_kappa_base "${TQD_KAPPA_BASE:-2}" --tqd_kappa_max "${TQD_KAPPA_MAX:-8}" --tqd_quality_weighting --lr_warmup_steps "${LR_WARMUP_STEPS:-200}")
+  TRAIN_ARGS+=(
+    --timestep_sampling tqd_krea2_shift
+    --tqd_kappa_base "${TQD_KAPPA_BASE:-2}"
+    --tqd_kappa_max "${TQD_KAPPA_MAX:-8}"
+    --tqd_max_skew "${TQD_MAX_SKEW:-0.42}"
+    --tqd_quality_weighting
+    --tqd_quality_mode "${TQD_QUALITY_MODE:-timestep}"
+    --tqd_quality_norm "${TQD_QUALITY_NORM:-auto}"
+    --tqd_quality_power "${TQD_QUALITY_POWER:-1.0}"
+    --lr_warmup_steps "${LR_WARMUP_STEPS:-200}"
+  )
   LOG_PREFIX="${LOG_PREFIX:-tqd_rosie_}"
   LOG_TRACKER_NAME="${LOG_TRACKER_NAME:-krea2-trainer-tqd}"
   WANDB_RUN_NAME="${WANDB_RUN_NAME:-tqd-lora-run}"
@@ -167,6 +179,12 @@ if [[ "${GRADIENT_CHECKPOINTING_INTERVAL}" != "1" ]]; then
 fi
 if [[ "${LOG_LOSS_EVERY_N_STEPS}" != "1" ]]; then
   TRAIN_ARGS+=(--log_loss_every_n_steps "${LOG_LOSS_EVERY_N_STEPS}")
+fi
+if [[ "${MERGE_DATASET_BUCKETS}" == "1" ]]; then
+  TRAIN_ARGS+=(--merge_dataset_buckets)
+fi
+if [[ "${LOSS_TYPE}" != "mse" ]]; then
+  TRAIN_ARGS+=(--loss_type "${LOSS_TYPE}")
 fi
 printf '[INFO] Fresh training profile defaults: performance=%s compile=%s mode=%s dynamic=%s fp8=%s; gradient checkpointing retained; extra CLI overrides follow.\n' \
   "${TRAIN_PERFORMANCE}" "${ENABLE_COMPILE}" "${COMPILE_MODE}" "${COMPILE_DYNAMIC}" "${ENABLE_FP8}"

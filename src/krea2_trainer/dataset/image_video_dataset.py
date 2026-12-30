@@ -986,12 +986,87 @@ class VideoDataset(BaseDataset):
 
 
 class DatasetGroup(torch.utils.data.ConcatDataset):
-    def __init__(self, datasets: Sequence[Union[ImageDataset, VideoDataset]]):
+    def __init__(
+        self,
+        datasets: Sequence[Union[ImageDataset, VideoDataset]],
+        *,
+        merge_buckets: bool = False,
+        num_timestep_buckets: Optional[int] = None,
+        seed: Optional[int] = None,
+        shared_epoch: SharedEpoch = None,
+    ):
         super().__init__(datasets)
-        self.datasets: list[Union[ImageDataset, VideoDataset]] = datasets
+        self.datasets: list[Union[ImageDataset, VideoDataset]] = list(datasets)
         self.num_train_items = 0
         for dataset in self.datasets:
-            self.num_train_items += dataset.num_train_items
+            self.num_train_items += getattr(dataset, "num_train_items", 0)
+
+        self.merge_buckets = bool(merge_buckets)
+        self._merged_batch_manager: Optional[BucketBatchManager] = None
+        self._seed = 0 if seed is None else int(seed)
+        self._shared_epoch = shared_epoch
+        self._current_epoch = 0
+
+        if self.merge_buckets and len(self.datasets) > 1 and all(
+            getattr(dataset, "batch_manager", None) is not None for dataset in self.datasets
+        ):
+            batch_sizes = {dataset.batch_size for dataset in self.datasets}
+            if len(batch_sizes) != 1:
+                raise ValueError(f"Cannot merge buckets across datasets with different batch_size values: {sorted(batch_sizes)}")
+            merged_buckets: dict[Any, list[ItemInfo]] = {}
+            for dataset in self.datasets:
+                for reso, items in dataset.batch_manager.buckets.items():
+                    merged_buckets.setdefault(reso, []).extend(items)
+            self._merged_batch_manager = BucketBatchManager(
+                merged_buckets,
+                self.datasets[0].batch_size,
+                num_timestep_buckets=num_timestep_buckets,
+            )
+            logger.info(
+                "Merged buckets across %d datasets: %d total items, %d unified batches",
+                len(self.datasets),
+                self.num_train_items,
+                len(self._merged_batch_manager),
+            )
+            self._merged_batch_manager.show_bucket_info()
+
+    def get_tqd_score_pairs(self) -> Optional[list[tuple[float, float]]]:
+        """Return repeat-weighted (structure, detail) score pairs if every item in the group is TQD-scored."""
+        pairs: list[tuple[float, float]] = []
+        saw_unscored = False
+        for dataset in self.datasets:
+            manager = getattr(dataset, "batch_manager", None)
+            if manager is None:
+                return None
+            for items in manager.buckets.values():
+                for item in items:
+                    if item.tqd_structure_score is None or item.tqd_detail_score is None:
+                        saw_unscored = True
+                    else:
+                        pairs.append((float(item.tqd_structure_score), float(item.tqd_detail_score)))
+        if not pairs or saw_unscored:
+            return None
+        return pairs
+
+    def __len__(self):
+        if self._merged_batch_manager is not None:
+            return len(self._merged_batch_manager)
+        return super().__len__()
+
+    def __getitem__(self, idx):
+        if self._merged_batch_manager is not None:
+            assert self._shared_epoch is not None, "shared_epoch is None"
+            epoch = self._shared_epoch.value
+            if epoch > self._current_epoch:
+                num_epochs = epoch - self._current_epoch
+                for _ in range(num_epochs):
+                    self._current_epoch += 1
+                    random.seed(self._seed + self._current_epoch)
+                    self._merged_batch_manager.shuffle()
+            elif epoch < self._current_epoch:
+                self._current_epoch = epoch
+            return self._merged_batch_manager[idx]
+        return super().__getitem__(idx)
 
     def set_current_epoch(self, epoch):
         for dataset in self.datasets:

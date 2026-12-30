@@ -5,8 +5,14 @@ import unittest
 import torch
 
 from krea2_trainer.modules.scheduling_flow_match_discrete import FlowMatchDiscreteScheduler
-from krea2_trainer.training.parser_common import _add_timestep_args
-from krea2_trainer.training.timesteps import normalized_tqd_quality_weights, sample_structure_detail_tqd
+from krea2_trainer.training.parser_common import _add_timestep_args, setup_parser_common
+from krea2_trainer.training.preference import add_post_training_arguments, validate_post_training_args
+from krea2_trainer.training.timesteps import (
+    compute_global_tqd_quality_normalizer,
+    compute_tqd_sample_weights,
+    normalized_tqd_quality_weights,
+    sample_structure_detail_tqd,
+)
 from krea2_trainer.training.trainer_base import DiTOutput, NetworkTrainer
 
 
@@ -194,6 +200,151 @@ class StructureDetailTQDSamplerTests(unittest.TestCase):
         self.assertEqual(args.tqd_kappa_base, 3.0)
         self.assertEqual(args.tqd_kappa_max, 9.0)
         self.assertTrue(args.tqd_quality_weighting)
+
+    def test_max_skew_prevents_endpoint_collapse_and_preserves_equal_scores(self):
+        equal = torch.full((4,), 0.6)
+        cdf = torch.tensor([0.1, 0.3, 0.7, 0.9])
+        torch.testing.assert_close(
+            sample_structure_detail_tqd(equal, equal, kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=0.42, cdf_samples=cdf),
+            sample_structure_detail_tqd(equal, equal, kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=0.5, cdf_samples=cdf),
+            rtol=0,
+            atol=0,
+        )
+        torch.manual_seed(99)
+        unbounded = sample_structure_detail_tqd(
+            torch.ones(4000), torch.zeros(4000), kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=0.5
+        )
+        torch.manual_seed(99)
+        bounded = sample_structure_detail_tqd(
+            torch.ones(4000), torch.zeros(4000), kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=0.42
+        )
+        # Unbounded skew=0.5 pins extreme |s-d|=1 draws to pure noise (std ~ 0).
+        self.assertLess(unbounded.std().item(), 1e-3)
+        self.assertGreater(bounded.std().item(), 0.04)
+        self.assertLess(bounded.mean().item(), 0.96)
+        self.assertGreater(bounded.mean().item(), 0.75)
+
+        for bad_skew in (0.0, -0.2, 0.51, float("nan"), True):
+            with self.assertRaisesRegex(ValueError, "max_skew"):
+                sample_structure_detail_tqd(equal, equal, kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=bad_skew)
+
+    def test_timestep_coupled_weights_suppress_weak_regime_and_have_unit_global_expectation(self):
+        # High structure (0.95), broken details (0.10): high-noise draw gets strong weight, tail detail draw gets suppressed.
+        s = torch.tensor([0.95, 0.95])
+        d = torch.tensor([0.10, 0.10])
+        u = torch.tensor([0.90, 0.10])
+        w = compute_tqd_sample_weights(s, d, quality_mode="timestep", cdf_samples=u, global_normalizer=0.6)
+        self.assertGreater((w[0] / w[1]).item(), 4.5)
+
+        # Analytical global normalizer guarantees E[w] == 1.0 across dataset items and Beta draws (even at B=1).
+        dataset_pairs = [(0.95, 0.15), (0.20, 0.90), (0.85, 0.85), (0.25, 0.25)]
+        for mode in ("max", "mean", "timestep"):
+            for power in (1.0, 1.5):
+                norm = compute_global_tqd_quality_normalizer(
+                    dataset_pairs,
+                    quality_mode=mode,
+                    quality_power=power,
+                    kappa_base=2.0,
+                    kappa_max=8.0,
+                    max_skew=0.42,
+                )
+                torch.manual_seed(321)
+                n_draws = 8000
+                s_rep = torch.tensor([p[0] for p in dataset_pairs]).repeat_interleave(n_draws)
+                d_rep = torch.tensor([p[1] for p in dataset_pairs]).repeat_interleave(n_draws)
+                _, u_draws = sample_structure_detail_tqd(
+                    s_rep, d_rep, kappa_base=2.0, kappa_max=8.0, sigmoid_scale=1.0, max_skew=0.42, return_cdf=True
+                )
+                weights = compute_tqd_sample_weights(
+                    s_rep,
+                    d_rep,
+                    quality_mode=mode,
+                    quality_power=power,
+                    cdf_samples=u_draws,
+                    global_normalizer=norm,
+                )
+                self.assertAlmostEqual(weights.mean().item(), 1.0, delta=0.015)
+
+    def test_global_normalization_makes_batch_size_one_quality_weighting_active(self):
+        from tests.test_post_training import TinyDiT, arguments, toy_accelerator
+
+        trainer = NetworkTrainer()
+        trainer.call_dit = lambda *a, **kw: DiTOutput(pred=torch.ones(1, 2, 1, 2, 2), target=torch.zeros(1, 2, 1, 2, 2))
+        trainer._tqd_global_quality_normalizer = compute_global_tqd_quality_normalizer(
+            [(0.9, 0.9), (0.2, 0.2)], quality_mode="timestep", max_skew=0.42
+        )
+        args = arguments()
+        args.timestep_sampling = "tqd_krea2_shift"
+        args.tqd_quality_weighting = True
+        args.tqd_quality_mode = "timestep"
+        args.tqd_quality_norm = "auto"
+        args.tqd_quality_power = 1.0
+        args.tqd_max_skew = 0.42
+        accelerator = toy_accelerator()
+        latents = torch.zeros(1, 2, 1, 2, 2)
+
+        def single_item_loss(score: float) -> float:
+            batch = dict(
+                latents=latents,
+                timesteps=None,
+                tqd_structure_score=torch.tensor([score]),
+                tqd_detail_score=torch.tensor([score]),
+                tqd_score_values=((score, score),),
+            )
+            loss, _ = trainer.process_batch(
+                args, accelerator, TinyDiT(), None, batch, latents, torch.ones_like(latents), None, torch.bfloat16, torch.float32, None, 0
+            )
+            return loss.item()
+
+        high_loss = single_item_loss(0.9)
+        low_loss = single_item_loss(0.2)
+        self.assertAlmostEqual(high_loss / low_loss, 0.9 / 0.2, places=5)
+        self.assertAlmostEqual(0.5 * (high_loss + low_loss), 1.0, places=5)
+
+    def test_charbonnier_and_huber_losses_and_post_training_guards(self):
+        trainer = NetworkTrainer()
+        pred = torch.tensor([[10.0], [0.2]], requires_grad=True)
+        target = torch.zeros_like(pred)
+        mse_loss, _ = trainer.compute_loss(
+            argparse.Namespace(weighting_scheme="none", loss_type="mse"), DiTOutput(pred, target), torch.ones(2), None, torch.float32, torch.float32, 0
+        )
+        mse_grad = torch.autograd.grad(mse_loss, pred, retain_graph=True)[0]
+        for ltype in ("charbonnier", "huber"):
+            robust_loss, _ = trainer.compute_loss(
+                argparse.Namespace(weighting_scheme="none", loss_type=ltype, loss_huber_delta=0.1),
+                DiTOutput(pred, target),
+                torch.ones(2),
+                None,
+                torch.float32,
+                torch.float32,
+                0,
+                sample_weights=torch.tensor([1.5, 0.5]),
+            )
+            robust_grad = torch.autograd.grad(robust_loss, pred, retain_graph=True)[0]
+            self.assertTrue(torch.isfinite(robust_grad).all())
+            # Outlier element [0] (error=10.0) has a much smaller gradient magnitude under robust losses than squared error.
+            self.assertLess(robust_grad[0].abs().item(), mse_grad[0].abs().item() * 0.25)
+
+        parser = add_post_training_arguments(setup_parser_common())
+        parser.add_argument("--preset", default=None)
+        parser.add_argument("--cache_te_every_epoch", action="store_true")
+        parser.add_argument("--turbo_dit", default=None)
+        parser.add_argument("--turbo_dit_cache", action="store_true")
+        base_post = [
+            "--post_training", "rft",
+            "--mixed_precision", "bf16",
+            "--preference_manifest", "pairs.jsonl",
+            "--network_module", "krea2_trainer.networks.lora_krea2",
+        ]
+        for illegal in (
+            ["--tqd_max_skew", "0.42"],
+            ["--tqd_quality_mode", "timestep"],
+            ["--tqd_quality_power", "1.5"],
+            ["--loss_type", "charbonnier"],
+            ["--merge_dataset_buckets"],
+        ):
+            with self.assertRaises(ValueError):
+                validate_post_training_args(parser.parse_args(base_post + illegal))
 
 
 if __name__ == "__main__":
